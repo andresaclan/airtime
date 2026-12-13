@@ -12,7 +12,7 @@
 //
 // Don't call page.bringToFront() or context.newPage(); both bring Chrome to the
 // front. Use newBackgroundPage() for another window.
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,24 +23,36 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** @param {import('playwright-core').BrowserType} chromium */
 export async function launchBackground(chromium, { width = 1400, height = 900 } = {}) {
 	const profile = mkdtempSync(join(tmpdir(), 'airtime-chrome-'));
-	spawnSync('open', [
-		'-g',
-		'-n',
-		'-a',
-		'Google Chrome',
-		'--args',
-		// Port 0 lets Chrome pick a free port and write it to DevToolsActivePort, so
-		// parallel launches never collide.
-		'--remote-debugging-port=0',
-		`--user-data-dir=${profile}`,
-		'--no-startup-window',
-		'--no-first-run',
-		'--no-default-browser-check',
-		'--disable-background-timer-throttling',
-		'--disable-renderer-backgrounding',
-		'--disable-backgrounding-occluded-windows',
-		'--autoplay-policy=no-user-gesture-required'
-	]);
+	// Async, with a limit: a blocked `open` must fail the caller, not freeze its
+	// event loop (and with it every Playwright timeout in that worker).
+	const opened = new Promise((resolve, reject) =>
+		execFile(
+			'open',
+			[
+				'-g',
+				'-n',
+				'-a',
+				'Google Chrome',
+				'--args',
+				// Port 0 lets Chrome pick a free port and write it to DevToolsActivePort, so
+				// parallel launches never collide.
+				'--remote-debugging-port=0',
+				`--user-data-dir=${profile}`,
+				'--no-startup-window',
+				'--no-first-run',
+				'--no-default-browser-check',
+				'--disable-background-timer-throttling',
+				'--disable-renderer-backgrounding',
+				'--disable-backgrounding-occluded-windows',
+				'--autoplay-policy=no-user-gesture-required',
+				// Never wait on a Keychain prompt for Chrome Safe Storage (as Playwright does).
+				'--use-mock-keychain'
+			],
+			{ timeout: 15_000 },
+			(error) => (error ? reject(error) : resolve(undefined))
+		)
+	);
+	await opened;
 
 	// Wait for the endpoint outside Playwright so startup probes do not create
 	// partial browser connections in the test's tracing scope.

@@ -7,7 +7,7 @@
 // file changed after that commit. Merging main without playback changes keeps it.
 //
 // Env: BASE_SHA and HEAD_SHA (the pull request's), GITHUB_REPOSITORY, GH_TOKEN.
-import { $ } from 'bun';
+// `Bun.$` rather than an import of 'bun', so Node (vitest) can import PLAYBACK_PATHS.
 
 export const CONTEXT = 'ios-frames';
 
@@ -24,11 +24,12 @@ export const PLAYBACK_PATHS = [
 ];
 
 async function changed(from: string, to: string) {
-	const out = await $`git diff --name-only ${from} ${to} -- ${PLAYBACK_PATHS}`.text();
+	const out = await Bun.$`git diff --name-only ${from} ${to} -- ${PLAYBACK_PATHS}`.text();
 	return out.split('\n').filter(Boolean);
 }
 
 if (import.meta.main) {
+	const { $ } = Bun;
 	const { BASE_SHA: base, HEAD_SHA: head, GITHUB_REPOSITORY: repository } = process.env;
 	if (!base || !head || !repository) {
 		console.log('Not a pull request: nothing to check.');
