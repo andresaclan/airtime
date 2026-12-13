@@ -3,10 +3,11 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
 	testDir: './tests/frame-stepping',
 	testMatch: '**/*.spec.ts',
-	// Every case launches its own browser, so cases are independent. CI's macOS
-	// runners have 3 cores; at 4 workers WebKit left a seek unfinished for 10 s.
+	// Every case launches its own browser, so cases are independent. CI's 3-core
+	// macOS runners stay serial: under parallel load WebKit settled on the wrong
+	// picture after a step (a real timing race, not a harness fault).
 	fullyParallel: true,
-	workers: Number(process.env.FRAME_WORKERS ?? (process.env.CI ? 2 : 4)),
+	workers: Number(process.env.FRAME_WORKERS ?? (process.env.CI ? 1 : 4)),
 	// A wedged browser must fail the run, not hold a runner until the job's limit.
 	globalTimeout: 8 * 60_000,
 	// A flaky result is a regression to investigate, not a green rerun.

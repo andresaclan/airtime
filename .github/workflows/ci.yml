@@ -70,20 +70,18 @@ jobs:
         with:
           node-version: 22
       - run: bun install --frozen-lockfile
-      # Chrome and Safari come with the runner image: the Chrome job drives the
-      # installed Chrome through scripts/background-chrome.mjs, which records no
-      # video. Only Playwright WebKit (and its ffmpeg) is downloaded, during the build.
-      - name: Build, and install Playwright WebKit
+      # Install the browser while the app builds. Chrome is reinstalled although the
+      # image has one: `open -a` timed out on the image's copy every time.
+      - name: Build, and install the browser
         shell: bash
         run: |
-          if [[ '${{ matrix.browser }}' == webkit* ]]; then
-            bun run build &
-            build=$!
-            bunx playwright install webkit ffmpeg
-            wait "$build"
-          else
-            bun run build
-          fi
+          bun run build &
+          build=$!
+          case '${{ matrix.browser }}' in
+            chrome) bunx playwright install chrome ;;
+            webkit*) bunx playwright install webkit ffmpeg ;;
+          esac
+          wait "$build"
       - name: Check decoded frame stepping
         if: matrix.browser != 'safari'
         env:
