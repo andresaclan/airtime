@@ -5,8 +5,8 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
-enum Screen: Equatable {
-	case home
+enum Screen: Hashable {
+	case home, sessions, trends
 	case player
 	/// Results of the open video's session.
 	case results
@@ -18,13 +18,17 @@ enum Screen: Equatable {
 @MainActor @Observable
 final class AppModel {
 	let store: Store
-	var screen: Screen = .home
+	var screen: Screen = .home {
+		didSet {
+			if oldValue == .player && screen != .player { workspace?.player.pause() }
+		}
+	}
 	private(set) var workspace: Workspace?
 	private(set) var sessions: [Session] = []
 	private(set) var drafts: [Draft] = []
 	private(set) var unreadable = 0
-	var showSessions = false
-	var sessionsTab: SessionsTab = .list
+	var showInfo = false
+	var dockControls = false
 	var showKeybinds = false
 	var notice: String?
 	/// A video being opened (fingerprinting, reading its frame table).
@@ -38,8 +42,6 @@ final class AppModel {
 		request += 1
 		return request
 	}
-
-	enum SessionsTab: Hashable { case list, trends }
 
 	init(store: Store = Store()) {
 		self.store = store
@@ -206,10 +208,10 @@ final class AppModel {
 		reload()
 	}
 
-	func goHome() {
+	func goHome(_ destination: Screen = .home) {
 		workspace?.player.pause()
 		workspace?.flushDraft()
-		screen = .home
+		screen = destination
 		reload()
 	}
 

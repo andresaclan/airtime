@@ -1,13 +1,14 @@
 import AVFoundation
 import AirtimeKit
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 
 /// Drives the app from a script and renders its window to PNGs, for checking the UI without a
 /// screen recording permission or taking focus: `AIRTIME_SCRIPT=steps.txt open -g Airtime.app`.
 ///
 /// One step per line: `open <video>`, `import <export.json>`, `key <characters>`, `keycode <n>`,
-/// `wait <ms>`, `snap <file.png>`, `screen home|player|results`, `sessions list|trends`,
+/// `appearance light|dark|system`, `detail`, `info`, `wait <ms>`, `snap <file.png>`, `screen home|player|results`, `sessions list|trends`,
 /// `keybinds`, `dismiss`, `save`, `frame <n>`, `size <w>x<h>`, `log <text>`, `quit`.
 @MainActor
 enum DebugScript {
@@ -28,6 +29,14 @@ enum DebugScript {
 
 	private static func run(_ command: String, _ argument: String, app: AppModel) async {
 		switch command {
+		case "appearance":
+			switch argument {
+			case "light": NSApp.appearance = NSAppearance(named: .aqua)
+			case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+			default: NSApp.appearance = nil
+			}
+		case "detail": NotificationCenter.default.post(name: .airtimeJumpDetail, object: nil)
+		case "info": app.showInfo = true
 		case "open": await app.open(URL(fileURLWithPath: argument))
 		case "import":
 			_ = try? app.store.importBackup(Data(contentsOf: URL(fileURLWithPath: argument)))
@@ -55,11 +64,10 @@ enum DebugScript {
 		case "add-folder": app.store.updateLibrary { $0.folders.append(argument) }
 		case "saved-results": if let first = app.sessions.first { app.screen = .savedResults(first.id) }
 		case "sessions":
-			app.sessionsTab = argument == "trends" ? .trends : .list
-			app.showSessions = true
+			app.goHome(argument == "trends" ? .trends : .sessions)
 		case "keybinds": app.showKeybinds = true
 		case "dismiss":
-			app.showSessions = false
+			app.showInfo = false
 			app.showKeybinds = false
 		case "save": app.save()
 		case "frame": await app.workspace?.player.seek(toFrame: Int(argument) ?? 0)
@@ -69,9 +77,42 @@ enum DebugScript {
 				window.setContentSize(NSSize(width: dims[0], height: dims[1]))
 			}
 		case "log": print("[script]", argument, state(app))
+		// `cpu <label>`: main-thread CPU (the UI's cost) and wall time since the last `cpu` step.
+		case "cpu":
+			let now = (mainThreadCPU(), Date())
+			if let last = cpuMark {
+				print(String(format: "[script] cpu %@ main %.0f ms over %.0f ms wall", argument, (now.0 - last.0) * 1000, now.1.timeIntervalSince(last.1) * 1000))
+			}
+			cpuMark = now
+		case "play": app.workspace?.player.togglePlay()
+		// `steps <n>`: n single-frame steps forward, each shown before the next.
+		case "steps":
+			guard let player = app.workspace?.player else { return }
+			let count = Int(argument) ?? 1
+			let direction = count < 0 ? -1 : 1
+			for _ in 0..<abs(count) {
+				let target = player.frame + direction
+				player.step(direction)
+				// Await the seek rather than polling, so the loop adds no main-thread work of its own.
+				await player.settled()
+				if player.presentedFrame != target { print("[script] step missed", target, player.presentedFrame) }
+			}
 		case "quit": NSApp.terminate(nil)
 		default: print("[script] unknown step:", command)
 		}
+	}
+
+	private static var cpuMark: (Double, Date)?
+
+	private static func mainThreadCPU() -> Double {
+		var info = thread_basic_info()
+		var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+		let thread = pthread_mach_thread_np(pthread_self())
+		let result = withUnsafeMutablePointer(to: &info) {
+			$0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count) }
+		}
+		guard result == KERN_SUCCESS else { return 0 }
+		return Double(info.user_time.seconds + info.system_time.seconds) + Double(info.user_time.microseconds + info.system_time.microseconds) / 1e6
 	}
 
 	private static func state(_ app: AppModel) -> String {
@@ -98,6 +139,13 @@ enum DebugScript {
 	private static func snap(to path: String, app: AppModel) async {
 		try? await Task.sleep(for: .milliseconds(150))
 		guard let window = mainWindow, let content = window.contentView?.superview ?? window.contentView else { return }
+		// The compositor draws Liquid Glass and AVPlayerLayer outside cacheDisplay.
+		// Limit capture to this process and window, even when another app covers it.
+		if let png = await windowImage(window) {
+			try? png.write(to: URL(fileURLWithPath: path))
+			print("[script] snap", path, state(app))
+			return
+		}
 		let bounds = content.bounds
 		guard let rep = content.bitmapImageRepForCachingDisplay(in: bounds) else { return }
 		content.cacheDisplay(in: bounds, to: rep)
@@ -125,6 +173,24 @@ enum DebugScript {
 		guard let tiff = composite.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { return }
 		try? png.write(to: URL(fileURLWithPath: path))
 		print("[script] snap", path, state(app))
+	}
+
+	private static func windowImage(_ window: NSWindow) async -> Data? {
+		do {
+			let own = try await SCShareableContent.currentProcess
+			guard let source = own.windows.first(where: { $0.windowID == window.windowNumber }) else { return nil }
+			let filter = SCContentFilter(desktopIndependentWindow: source)
+			let config = SCScreenshotConfiguration()
+			config.showsCursor = false
+			config.ignoreShadows = true
+			config.dynamicRange = .sdr
+			let capture = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
+			guard let image = capture.sdrImage else { return nil }
+			return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+		} catch {
+			print("[script] falling back to view drawing:", error)
+			return nil
+		}
 	}
 
 	private static func currentFrame(_ workspace: Workspace) async -> CGImage? {

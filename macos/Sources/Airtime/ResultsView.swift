@@ -1,8 +1,6 @@
 import AirtimeKit
 import SwiftUI
 
-/// Everything a session measured, and its details. For the open video it edits the session being
-/// marked; for a saved session without its video, edits save straight away.
 struct ResultsView: View {
 	@Environment(AppModel.self) private var app
 	var workspace: Workspace?
@@ -10,31 +8,16 @@ struct ResultsView: View {
 
 	var body: some View {
 		if let workspace {
-			ResultsBody(
-				marks: workspace.marks, timing: workspace.timing, precisionNote: precisionNote(fps: workspace.timing.fps, scale: workspace.timeScale, saved: false),
-				fields: SessionFields(
-					title: Binding(get: { workspace.title }, set: { workspace.title = $0 }),
-					jumpType: Binding(get: { workspace.jumpType }, set: { workspace.jumpType = $0 }),
-					timeScale: Binding(get: { workspace.timeScale }, set: { workspace.timeScale = $0 }),
-					recordedAt: Binding(get: { workspace.recordedAt }, set: { workspace.recordedAt = $0 }),
-					notes: Binding(get: { workspace.notes }, set: { workspace.notes = $0 })),
-				back: ("Video", { app.screen = .player }),
-				trailing: nil,
-				openJump: { mark in
-					app.screen = .player
-					workspace.seek(to: mark)
-				})
+			ResultsBody(marks: workspace.marks, timing: workspace.timing, fields: SessionFields(workspace), saved: false) { mark in
+				app.screen = .player
+				workspace.seek(to: mark)
+			}
 		} else if let sessionId, let session = app.session(id: sessionId) {
 			SavedResults(session: session)
 		} else {
-			Text("This session was deleted.").foregroundStyle(Theme.fgMuted).frame(maxWidth: .infinity, maxHeight: .infinity)
+			ContentUnavailableView("Session Deleted", systemImage: "film")
 		}
 	}
-}
-
-func precisionNote(fps: Double, scale: Double, saved: Bool) -> String {
-	let frame = String(format: "%.1f", 1000 / fps * scale)
-	return saved ? "Estimated from the saved frame rate: ±\(frame) ms per frame." : "Read from frames: ±\(frame) ms per frame."
 }
 
 private struct SavedResults: View {
@@ -42,14 +25,13 @@ private struct SavedResults: View {
 	@State var session: Session
 
 	var body: some View {
-		ResultsBody(
-			marks: session.marks, timing: session.savedTiming, precisionNote: precisionNote(fps: session.frameRate.value, scale: session.timeScale, saved: true),
-			fields: SessionFields(
-				title: binding(\.title), jumpType: binding(\.jumpType), timeScale: binding(\.timeScale),
-				recordedAt: binding(\.recordedAt), notes: binding(\.notes)),
-			back: ("Home", { app.screen = .home }),
-			trailing: ("Open video", { Task { await app.openVideo(for: session) } }),
-			openJump: { mark in Task { await app.openVideo(for: session, atMark: mark.time) } })
+		@Bindable var app = app
+		let fields = SessionFields(title: binding(\.title), jumpType: binding(\.jumpType), timeScale: binding(\.timeScale),
+			recordedAt: binding(\.recordedAt), notes: binding(\.notes))
+		ResultsBody(marks: session.marks, timing: session.savedTiming, fields: fields, saved: true) { mark in
+			Task { await app.openVideo(for: session, atMark: mark.time) }
+		}
+		.sheet(isPresented: $app.showInfo) { SessionForm(fields: fields) }
 	}
 
 	private func binding<T: Equatable>(_ path: WritableKeyPath<Session, T>) -> Binding<T> {
@@ -69,14 +51,21 @@ struct SessionFields {
 	var notes: Binding<String>
 }
 
+extension SessionFields {
+	@MainActor init(_ workspace: Workspace) {
+		@Bindable var workspace = workspace
+		self.init(title: $workspace.title, jumpType: $workspace.jumpType, timeScale: $workspace.timeScale,
+			recordedAt: $workspace.recordedAt, notes: $workspace.notes)
+	}
+}
+
 private struct ResultsBody: View {
-	var marks: [Mark]
-	var timing: Timing
-	var precisionNote: String
-	var fields: SessionFields
-	var back: (String, () -> Void)
-	var trailing: (String, () -> Void)?
-	var openJump: (Mark) -> Void
+	@Environment(AppModel.self) private var app
+	let marks: [Mark]
+	let timing: Timing
+	let fields: SessionFields
+	let saved: Bool
+	let openJump: (Mark) -> Void
 
 	var body: some View {
 		let sorted = sortMarks(marks)
@@ -85,242 +74,133 @@ private struct ResultsBody: View {
 		let completed = units.filter { $0.flight != nil }
 		let best = bestUnit(units)
 		let date = isoDate(fields.recordedAt.wrappedValue)
-
-		VStack(spacing: 0) {
-			ZStack {
-				Text("Results").font(.system(size: 14, weight: .semibold))
+		ScrollView {
+			VStack(alignment: .leading, spacing: 32) {
 				HStack {
-					Button(action: back.1) {
-						HStack(spacing: 4) {
-							Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-							Text(back.0)
-						}
+					VStack(alignment: .leading, spacing: 6) {
+						Text(fields.title.wrappedValue.isEmpty ? "Untitled" : fields.title.wrappedValue)
+							.font(.largeTitle.bold()).lineLimit(2)
+						Text([date?.mediumDate, fields.jumpType.wrappedValue?.label,
+							"\(completed.count) jump\(completed.count == 1 ? "" : "s")"].compactMap { $0 }.joined(separator: " · "))
+							.foregroundStyle(.secondary)
 					}
-					.buttonStyle(.plain).keyboardShortcut(.cancelAction)
 					Spacer()
-					if let trailing { Button(trailing.0, action: trailing.1).buttonStyle(.plain).fontWeight(.medium) }
+					Button("Edit Session", systemImage: "pencil") { app.showInfo = true }.buttonStyle(.glass)
 				}
-			}
-			.font(.system(size: 14))
-			.padding(.horizontal, 24)
-			.frame(height: 52)
-			.overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
-
-			ScrollView {
-				HStack(alignment: .top, spacing: 64) {
-					VStack(alignment: .leading, spacing: 28) {
-						VStack(alignment: .leading, spacing: 6) {
-							Text(fields.title.wrappedValue.isEmpty ? "Untitled" : fields.title.wrappedValue).font(.system(size: 30, weight: .semibold)).lineLimit(2)
-							Text(([ "\(completed.count) jump\(completed.count == 1 ? "" : "s")", fields.jumpType.wrappedValue?.label, date?.mediumDate ] as [String?]).compactMap { $0 }.joined(separator: " · "))
-								.font(.system(size: 15)).foregroundStyle(Theme.fgSecondary)
+				if let best, let flight = best.flight {
+					HStack(alignment: .lastTextBaseline, spacing: 40) {
+						VStack(alignment: .leading, spacing: 4) {
+							Text("Best Flight").font(.title3.weight(.semibold))
+							Measure(value: ms(flight.realSeconds), size: 80, weight: .bold, color: .blue)
 						}
-						if let best, let flight = best.flight {
-							HStack(alignment: .bottom, spacing: 56) {
-								VStack(alignment: .leading, spacing: 4) {
-									let label = bestFlightLabel(best, completed: completed, best: best)
-									let index = (units.firstIndex { $0.id == best.id } ?? 0) + 1
-									Text(label == "Joint best" ? "Joint best flight" : "Best flight · Jump \(index)").font(.system(size: 13)).foregroundStyle(Theme.fgSecondary)
-									Measure(value: ms(flight.realSeconds), size: 76, weight: .semibold)
-								}
-								if completed.count > 1, let average = averageFlight(units) {
-									VStack(alignment: .leading, spacing: 4) {
-										Text("Average flight").font(.system(size: 13)).foregroundStyle(Theme.fgSecondary)
-										Measure(value: ms(average), size: 34, weight: .semibold, color: Theme.fgSecondary)
-									}
-									.padding(.bottom, 8)
-								}
-							}
-						} else {
-							Text("No completed jumps yet. Mark a takeoff and its landing to measure a flight.")
-								.font(.system(size: 14)).foregroundStyle(Theme.fgSecondary)
-						}
-						if !units.isEmpty {
-							jumpsTable(units: units, completed: completed, best: best)
-						}
-						if completed.count > 1, let longest = best?.flight?.realSeconds {
-							VStack(alignment: .leading, spacing: 10) {
-								Text("Flight by jump").font(.system(size: 15, weight: .semibold))
-								VStack(spacing: 14) {
-									ForEach(Array(units.enumerated()), id: \.element.id) { index, unit in
-										if let flight = unit.flight {
-											let isBest = !bestFlightLabel(unit, completed: completed, best: best).isEmpty
-											HStack(spacing: 16) {
-												Text("Jump \(index + 1)").font(.system(size: 13)).foregroundStyle(isBest ? Theme.fg : Theme.fgSecondary).frame(width: 64, alignment: .leading)
-												GeometryReader { geo in
-													ZStack(alignment: .leading) {
-														Capsule().fill(Theme.fg.opacity(0.08))
-														Capsule().fill(isBest ? Theme.fg.opacity(0.9) : Theme.fg.opacity(0.4))
-															.frame(width: geo.size.width * flight.realSeconds / longest)
-													}
-												}
-												.frame(height: 6)
-												Measure(value: ms(flight.realSeconds), size: 13, weight: .semibold).frame(width: 64, alignment: .trailing)
-											}
-										}
-									}
-								}
-								.padding(16)
-								.card()
+						if completed.count > 1, let average = averageFlight(units) {
+							VStack(alignment: .leading, spacing: 4) {
+								Text("Average Flight").foregroundStyle(.secondary)
+								Measure(value: ms(average), size: 32)
 							}
 						}
 					}
-					.frame(maxWidth: 680, alignment: .leading)
-					SessionForm(fields: fields)
-						.frame(width: 344)
-						.fixedSize(horizontal: false, vertical: true)
+				} else {
+					Text("Mark a takeoff and landing to measure flight time.").font(.title3)
 				}
-				.padding(.horizontal, 40)
-				.padding(.vertical, 40)
-				.frame(maxWidth: 1180)
-				.frame(maxWidth: .infinity)
+				if !units.isEmpty {
+					comparison(units, completed: completed, best: best)
+				}
+				if !fields.notes.wrappedValue.isEmpty {
+					VStack(alignment: .leading, spacing: 8) {
+						Text("Notes").font(.headline)
+						Text(fields.notes.wrappedValue).textSelection(.enabled)
+					}
+				}
 			}
+			.libraryMargins()
 		}
 	}
 
-	private func jumpsTable(units: [JumpUnit], completed: [JumpUnit], best: JumpUnit?) -> some View {
-		VStack(alignment: .leading, spacing: 8) {
-			Text("Jumps").font(.system(size: 15, weight: .semibold))
-			VStack(spacing: 0) {
-				HStack {
-					Text("Jump").frame(maxWidth: .infinity, alignment: .leading)
-					Text("Flight").frame(width: 100, alignment: .trailing)
-					Text("Contact").frame(width: 110, alignment: .trailing)
-					Text("RSI").frame(width: 90, alignment: .trailing)
-					Spacer().frame(width: 34)
-				}
-				.font(.system(size: 12)).foregroundStyle(Theme.fgMuted)
-				.padding(.horizontal, 16).frame(height: 32)
-				ForEach(Array(units.enumerated()), id: \.element.id) { index, unit in
-					Divider().overlay(Theme.border)
-					Button {
-						if let mark = unit.takeoff ?? unit.plant { openJump(mark) }
-					} label: {
-						HStack {
-							HStack(spacing: 8) {
-								Text("Jump \(index + 1)").font(.system(size: 15, weight: .medium))
-								let label = bestFlightLabel(unit, completed: completed, best: best)
-								if !label.isEmpty { Text(label).font(.system(size: 12)).foregroundStyle(Theme.fgSecondary) }
-							}
-							.frame(maxWidth: .infinity, alignment: .leading)
-							Group {
-								if let flight = unit.flight { Measure(value: ms(flight.realSeconds), size: 17, weight: .semibold) } else { Text("Incomplete").font(.system(size: 12)).foregroundStyle(Theme.fgMuted) }
-							}
-							.frame(width: 100, alignment: .trailing)
-							Group {
-								if let contact = unit.contact { Measure(value: ms(contact.realSeconds), size: 14, weight: .regular, color: Theme.fgSecondary) } else { Text("–").foregroundStyle(Theme.fgMuted) }
-							}
-							.frame(width: 110, alignment: .trailing)
-							Group {
-								let jump = Jump(takeoff: unit.takeoff ?? unit.plant!, landing: unit.landing, contact: unit.contact, flight: unit.flight)
-								if let value = rsi(jump) { Text(String(format: "%.2f", value)).font(Theme.number(14, weight: .regular)).foregroundStyle(Theme.fgSecondary) } else { Text("–").foregroundStyle(Theme.fgMuted) }
-							}
-							.frame(width: 90, alignment: .trailing)
-							Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.fgMuted).frame(width: 34)
-						}
-						.padding(.horizontal, 16)
-						.frame(height: 52)
-						.contentShape(Rectangle())
-					}
-					.buttonStyle(RowButtonStyle())
-					.help("Open this jump in the video")
-				}
+	private func comparison(_ units: [JumpUnit], completed: [JumpUnit], best: JumpUnit?) -> some View {
+		let frame = String(format: "%.1f", 1000 / timing.fps * fields.timeScale.wrappedValue)
+		return LazyVStack(alignment: .leading, spacing: 0) {
+			HStack(spacing: 24) {
+				Text("Jump").frame(maxWidth: .infinity, alignment: .leading)
+				Text("Flight").frame(width: 96, alignment: .trailing)
+				Text("Contact").frame(width: 90, alignment: .trailing)
+				Text("RSI").frame(width: 60, alignment: .trailing).help("Reactive strength index")
+				Spacer().frame(width: 20)
 			}
-			.card()
-			Text(units.contains { $0.contact != nil } ? "\(precisionNote) RSI is jump height over the contact before it." : precisionNote)
-				.font(.system(size: 12)).foregroundStyle(Theme.fgMuted)
+			.foregroundStyle(.secondary).padding(.bottom, 8)
+			ForEach(Array(units.enumerated()), id: \.element.id) { index, unit in
+				let label = bestFlightLabel(unit, completed: completed, best: best)
+				Divider()
+				Button {
+					if let mark = unit.takeoff ?? unit.plant { openJump(mark) }
+				} label: {
+					HStack(spacing: 24) {
+						HStack {
+							Text("Jump \(index + 1)").font(.headline)
+							if !label.isEmpty { Text(label).foregroundStyle(.secondary) }
+						}
+						.frame(width: 144, alignment: .leading)
+						GeometryReader { geo in
+							if let flight = unit.flight, let longest = best?.flight, longest.realSeconds > 0 {
+								Capsule().fill(label.isEmpty ? Color.secondary.opacity(0.5) : Color.blue)
+									.frame(width: geo.size.width * flight.realSeconds / longest.realSeconds)
+							}
+						}
+						.frame(height: 9)
+						Group {
+							if let flight = unit.flight { Measure(value: ms(flight.realSeconds), size: 20) }
+							else { Text("Incomplete").foregroundStyle(.secondary) }
+						}
+						.frame(width: 96, alignment: .trailing)
+						Text(unit.contact.map { "\(ms($0.realSeconds)) ms" } ?? "—").frame(width: 90, alignment: .trailing)
+						Text(unit.reactiveStrength).frame(width: 60, alignment: .trailing)
+						Image(systemName: "play.circle").font(.title3).foregroundStyle(.secondary).frame(width: 20)
+					}
+					.monospacedDigit().frame(height: 57).contentShape(Rectangle())
+				}
+				.buttonStyle(.plain).help("Review jump \(index + 1) in the video")
+			}
+			Divider()
+			Text(saved ? "Estimated from the saved frame rate, ±\(frame) ms per frame." : "Read from video frames, ±\(frame) ms per frame.")
+				.font(.callout).foregroundStyle(.secondary).padding(.top, 12)
 		}
 	}
 }
 
-/// The session's details as grouped rows: label left, value right, edited in place.
-private struct SessionForm: View {
-	var fields: SessionFields
-	@State private var editingDate = false
+struct SessionForm: View {
+	@Environment(\.dismiss) private var dismiss
+	let fields: SessionFields
 
 	var body: some View {
-		VStack(alignment: .leading, spacing: 10) {
-			Text("Session").font(.system(size: 15, weight: .semibold))
-			VStack(spacing: 0) {
-				row("Title") {
-					TextField("Title", text: fields.title).textFieldStyle(.plain).multilineTextAlignment(.trailing)
+		VStack(spacing: 0) {
+			HStack {
+				Text("Session Info").font(.title2.bold())
+				Spacer()
+				Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+			}
+			.padding(.horizontal, 22).padding(.top, 18)
+			Form {
+				Section {
+					TextField("Title", text: fields.title)
+					Picker("Jump type", selection: fields.jumpType) {
+						ForEach(JumpType.allCases) { Text($0.label).tag(Optional($0)) }
+						if fields.jumpType.wrappedValue == nil { Text("Not set").tag(JumpType?.none) }
+					}
+					Picker("Footage", selection: fields.timeScale) {
+						ForEach(timeScales) { Text($0.label).tag($0.value) }
+					}
+					DatePicker("Recorded", selection: Binding(
+						get: { isoDate(fields.recordedAt.wrappedValue) ?? Date() },
+						set: { fields.recordedAt.wrappedValue = ISODate.string($0) }))
+				} footer: {
+					Text("Recorded starts with the camera or file date. Choose the slow-motion factor used when recording to measure in real time.")
 				}
-				Divider().overlay(Theme.border)
-				row("Jump type") {
-					Menu {
-						Picker("Jump type", selection: fields.jumpType) {
-							ForEach(JumpType.allCases) { Text($0.label).tag(Optional($0)) }
-							if fields.jumpType.wrappedValue == nil { Text("Not set").tag(JumpType?.none) }
-						}
-						.pickerStyle(.inline)
-					} label: {
-						menuLabel(fields.jumpType.wrappedValue?.label ?? "Not set")
-					}
-					.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-				}
-				Divider().overlay(Theme.border)
-				row("Footage") {
-					Menu {
-						Picker("Footage", selection: fields.timeScale) {
-							ForEach(timeScales) { Text($0.label).tag($0.value) }
-						}
-						.pickerStyle(.inline)
-					} label: {
-						menuLabel(timeScales.first { $0.value == fields.timeScale.wrappedValue }?.label ?? "Real time")
-					}
-					.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-				}
-				Divider().overlay(Theme.border)
-				row("Recorded") {
-					Button {
-						editingDate = true
-					} label: {
-						menuLabel(isoDate(fields.recordedAt.wrappedValue)?.dateTime ?? "Not set")
-					}
-					.buttonStyle(.plain)
-					.popover(isPresented: $editingDate, arrowEdge: .bottom) {
-						let date = Binding<Date>(
-							get: { isoDate(fields.recordedAt.wrappedValue) ?? Date() },
-							set: { fields.recordedAt.wrappedValue = ISODate.string($0) })
-						VStack(alignment: .leading, spacing: 10) {
-							DatePicker("Date", selection: date, displayedComponents: .date).datePickerStyle(.graphical).labelsHidden()
-							DatePicker("Time", selection: date, displayedComponents: .hourAndMinute).labelsHidden()
-						}
-						.padding(14)
-					}
+				Section("Notes") {
+					TextEditor(text: fields.notes).scrollContentBackground(.hidden).frame(height: 92)
 				}
 			}
-			.font(.system(size: 14))
-			.card()
-			Text("Recorded starts as the date the camera wrote into the video, or the file's date.")
-				.font(.system(size: 12)).foregroundStyle(Theme.fgMuted).padding(.horizontal, 2)
-			VStack(alignment: .leading, spacing: 6) {
-				Text("Notes").font(.system(size: 14))
-				ZStack(alignment: .topLeading) {
-					if fields.notes.wrappedValue.isEmpty {
-						Text("Exercise, attempt, how it felt…").foregroundStyle(Theme.fgMuted).padding(.top, 1).padding(.leading, 5)
-					}
-					TextEditor(text: fields.notes).scrollContentBackground(.hidden).frame(minHeight: 70, maxHeight: 160)
-				}
-				.font(.system(size: 14))
-			}
-			.padding(14)
-			.card()
-			.padding(.top, 8)
+			.formStyle(.grouped)
 		}
-	}
-
-	private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-		HStack(spacing: 16) {
-			Text(label).foregroundStyle(Theme.fgSecondary)
-			Spacer(minLength: 8)
-			content()
-		}
-		.padding(.horizontal, 16)
-		.frame(height: 44)
-	}
-
-	private func menuLabel(_ text: String) -> some View {
-		// One Text, so a menu's label keeps the chevron after the value.
-		(Text(text).foregroundColor(Theme.fg) + Text("  ") + Text(Image(systemName: "chevron.up.chevron.down")).font(.system(size: 10, weight: .semibold)).foregroundColor(Theme.fgMuted))
+		.frame(width: 480, height: 460)
 	}
 }

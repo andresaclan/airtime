@@ -223,13 +223,18 @@ public final class VideoPlayer {
 	}
 
 	private func observe() {
-		let interval = CMTime(value: 1, timescale: 120)
+		// 30 a second (of media time) is plenty for what watches these during playback. Views
+		// that move with the picture follow `liveTime` on the display's own clock instead, and
+		// pausing or stepping reads AVFoundation's time directly, so nothing here limits accuracy.
+		let interval = CMTime(value: 1, timescale: 30)
 		timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] native in
 			MainActor.assumeIsolated {
 				guard let self, self.isPlaying, let timing = self.timing else { return }
 				self.time = self.canonical(native.seconds)
-				self.frame = timing.frame(at: self.time)
-				self.presentedFrame = self.frame
+				// Assigned only on a change: each assignment notifies every observer.
+				let frame = timing.frame(at: self.time)
+				if frame != self.frame { self.frame = frame }
+				if frame != self.presentedFrame { self.presentedFrame = frame }
 			}
 		}
 		endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem, queue: .main) { [weak self] _ in
@@ -374,8 +379,7 @@ public final class VideoPlayer {
 			let before = item.currentTime()
 			item.step(byCount: delta)
 			Task { @MainActor in
-				let deadline = Date().addingTimeInterval(0.25)
-				while item.currentTime() == before, Date() < deadline { try? await Task.sleep(for: .microseconds(250)) }
+				await Self.timeChange(of: item, from: before, timeout: 0.25)
 				guard generation == self.generation else { return }
 				let landed = timing.frame(at: self.canonical(item.currentTime().seconds))
 				self.seekInFlight = false
@@ -398,6 +402,33 @@ public final class VideoPlayer {
 				self.seekInFlight = false
 				self.finishMove(target, finished: finished, timing: timing)
 			}
+		}
+	}
+
+	/// Resolves once `item`'s time is no longer `before`, or after `timeout`. Waits on the
+	/// timebase's time-jumped notification, which a step posts, rather than polling: polling
+	/// every 250 µs cost more main-thread time than the step itself.
+	private static func timeChange(of item: AVPlayerItem, from before: CMTime, timeout: Double) async {
+		guard item.currentTime() == before else { return }
+		guard let timebase = item.timebase else {
+			let deadline = Date().addingTimeInterval(timeout)
+			while item.currentTime() == before, Date() < deadline { try? await Task.sleep(for: .microseconds(250)) }
+			return
+		}
+		let wait = TimeChangeWait()
+		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+			wait.continuation = continuation
+			wait.token = NotificationCenter.default.addObserver(
+				forName: Notification.Name(kCMTimebaseNotification_TimeJumped as String), object: timebase, queue: .main
+			) { _ in
+				MainActor.assumeIsolated { if item.currentTime() != before { wait.finish() } }
+			}
+			wait.timer = Task { @MainActor in
+				try? await Task.sleep(for: .seconds(timeout))
+				wait.finish()
+			}
+			// It may have landed before the observer was added.
+			if item.currentTime() != before { wait.finish() }
 		}
 	}
 
@@ -452,8 +483,37 @@ public final class VideoPlayer {
 		for waiter in waiters { waiter.resume() }
 	}
 
+	/// The playhead's canonical time now: AVFoundation's clock while playing, otherwise the start
+	/// of the frame on screen or being sought to. For views that follow playback on the
+	/// display's clock; read it outside observation tracking.
+	public var liveTime: Double {
+		guard let timing else { return 0 }
+		return isPlaying ? canonical(player.currentTime().seconds) : timing.startTime(ofFrame: frame)
+	}
+
+	/// The frame at `liveTime`.
+	public var liveFrame: Int {
+		guard isPlaying, let timing, let info else { return frame }
+		return timing.clamp(timing.frame(at: liveTime), duration: info.duration)
+	}
+
 	/// The canonical start time of the frame on screen: where a mark placed now goes.
 	public var frameStartTime: Double { timing?.startTime(ofFrame: frame) ?? 0 }
+}
+
+@MainActor
+private final class TimeChangeWait {
+	var continuation: CheckedContinuation<Void, Never>?
+	var token: NSObjectProtocol?
+	var timer: Task<Void, Never>?
+
+	func finish() {
+		guard let continuation else { return }
+		self.continuation = nil
+		if let token { NotificationCenter.default.removeObserver(token) }
+		timer?.cancel()
+		continuation.resume()
+	}
 }
 
 private func mimeType(_ url: URL) -> String {

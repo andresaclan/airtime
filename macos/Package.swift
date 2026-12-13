@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
 	name: "Airtime",
-	platforms: [.macOS(.v15)],
+	platforms: [.macOS("26.0")],
 	products: [
 		.executable(name: "Airtime", targets: ["Airtime"]),
 		.executable(name: "frame-check", targets: ["frame-check"])
