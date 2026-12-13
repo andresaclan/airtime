@@ -25,7 +25,7 @@ struct TimelineView: View {
 				Canvas { context, size in
 					let track = CGRect(x: 0, y: 9, width: size.width, height: 6)
 					context.fill(Path(roundedRect: track, cornerRadius: 3), with: .color(Theme.fg.opacity(contrast == .increased ? 0.35 : 0.17)))
-					context.fill(Path(roundedRect: CGRect(x: 0, y: 9, width: playhead, height: 6), cornerRadius: 3), with: .color(Theme.fg.opacity(contrast == .increased ? 0.75 : 0.45)))
+					context.fill(Path(roundedRect: CGRect(x: 0, y: 9, width: playhead, height: 6), cornerRadius: 3), with: .color(Theme.fg.opacity(contrast == .increased ? 0.75 : 0.32)))
 					// Flights as brighter spans.
 					for interval in flights {
 						let a = x(interval.from.time), b = x(interval.to.time)
@@ -66,7 +66,12 @@ struct TimelineView: View {
 						)
 						.onTapGesture { workspace.seek(to: mark) }
 				}
-				Rectangle().fill(Theme.fg).frame(width: 2, height: 16).position(x: playhead, y: 12).allowsHitTesting(false)
+				// A capsule knob, like the system's sliders.
+				Capsule().fill(.white)
+					.overlay(Capsule().strokeBorder(.black.opacity(0.18), lineWidth: 0.5))
+					.frame(width: 7, height: 20)
+					.shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+					.position(x: playhead, y: 12).allowsHitTesting(false)
 			}
 			.contentShape(Rectangle())
 			.coordinateSpace(name: "timeline")

@@ -272,7 +272,6 @@ struct RootView: View {
 
 	private func editor(_ workspace: Workspace) -> some View {
 		@Bindable var app = app
-		let saved = workspace.isSaved && !workspace.isDirty
 		return Group {
 			if app.screen == .player {
 				PlayerScreen(workspace: workspace)
@@ -281,7 +280,8 @@ struct RootView: View {
 			}
 		}
 		.navigationTitle(workspace.title.isEmpty ? workspace.info.url.lastPathComponent : workspace.title)
-		.navigationSubtitle([workspace.jumpType?.label, saved ? "Saved" : "Unsaved"].compactMap { $0 }.joined(separator: " · "))
+		.navigationSubtitle(workspace.jumpType?.label ?? "")
+		.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
 		.toolbar {
 			ToolbarItem(placement: .navigation) { libraryButton }
 			ToolbarItem(placement: .principal) {
@@ -292,21 +292,32 @@ struct RootView: View {
 				.labelsHidden().pickerStyle(.segmented).frame(width: 182)
 				.help("Switch between video and results (A)")
 			}
-			ToolbarItemGroup {
-				Button("Session Info", systemImage: "info.circle") { app.showInfo = true }
-					.help("Edit title, jump type, slow motion, recorded date and notes")
-				Button("Save") { app.save() }.disabled(saved).help("Save session (⌘S)")
+			// Save appears only when there's something to save, so a saved session's bar
+			// is just the back button, the view switch and one menu.
+			if workspace.isDirty {
+				ToolbarItem {
+					Button("Save") { app.save() }
+						.buttonStyle(.glassProminent)
+						.help("Save session (⌘S)")
+				}
+				ToolbarSpacer(.fixed)
+			}
+			ToolbarItem {
 				Menu("More", systemImage: "ellipsis") {
+					Button("Session Info…", systemImage: "info.circle") { app.showInfo = true }
+						.keyboardShortcut("i")
 					if app.screen == .player {
 						Toggle("Controls Below Video (V)", isOn: $app.dockControls)
-						Divider()
 					}
+					Divider()
 					Button("Open Video…", systemImage: "folder") { app.chooseVideo() }
 					Button("Saved Sessions", systemImage: "film.stack") { app.goHome(.sessions) }
 					Button("Trends", systemImage: "chart.xyaxis.line") { app.goHome(.trends) }
 					Divider()
 					Button("Keyboard Shortcuts", systemImage: "keyboard") { app.showKeybinds = true }
 				}
+				.menuIndicator(.hidden)
+				.help("Session info, view options and more")
 			}
 		}
 		.sheet(isPresented: $app.showInfo) { SessionForm(fields: SessionFields(workspace)) }

@@ -84,3 +84,25 @@ extension View {
 		modifier(VideoGlass(tint: tint, interactive: interactive))
 	}
 }
+
+/// The floating control bar under the video: one Liquid Glass platter, as in the system
+/// player. Everything inside it is drawn plainly, so glass never sits on glass.
+private struct ControlBarGlass: ViewModifier {
+	@Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+	@Environment(\.colorSchemeContrast) private var contrast
+
+	func body(content: Content) -> some View {
+		let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+		if reduceTransparency || contrast == .increased {
+			content.background(Color(nsColor: .windowBackgroundColor), in: shape)
+				.overlay(shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.6 : 0.15), lineWidth: 1))
+		} else {
+			content.glassEffect(.regular, in: shape)
+				.shadow(color: .black.opacity(0.12), radius: 14, y: 4)
+		}
+	}
+}
+
+extension View {
+	func controlBarGlass() -> some View { modifier(ControlBarGlass()) }
+}

@@ -19,7 +19,9 @@ struct PlayerScreen: View {
 		VStack(spacing: 0) {
 			VideoSurface(player: workspace.player, zoom: $zoom)
 				.frame(maxWidth: .infinity, maxHeight: .infinity)
-				.background(.black)
+				// Black only behind the picture: under the toolbar the window shows through, so
+				// the title stays legible in light mode.
+				.background(Color.black, ignoresSafeAreaEdges: [])
 				.overlay(alignment: .bottom) {
 					if !app.dockControls {
 						Transport(workspace: workspace).padding(.bottom, 22)
@@ -46,7 +48,9 @@ struct PlayerScreen: View {
 					JumpPanel(workspace: workspace)
 				}
 			}
-			.padding(.horizontal, 24).padding(.vertical, 14)
+			.padding(.horizontal, 22).padding(.vertical, 12)
+			.controlBarGlass()
+			.padding(.horizontal, 12).padding(.bottom, 12).padding(.top, app.dockControls ? 10 : 12)
 		}
 		.animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: reviewing)
 		.onReceive(NotificationCenter.default.publisher(for: .airtimeJumpDetail)) { _ in reviewing.toggle() }
