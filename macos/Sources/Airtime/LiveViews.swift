@@ -30,9 +30,99 @@ final class Watcher {
 	func cancel() { active = false }
 }
 
+/// Keeps a view in step with the playhead. While paused it follows the player's frame as it
+/// changes. While playing it follows a display link that reads AVFoundation's clock directly,
+/// so playback notifies nothing and costs one cheap callback per screen refresh.
 @MainActor
-private func playheadTime(_ player: VideoPlayer, _ timing: Timing) -> Double {
-	player.isPlaying ? player.time : timing.startTime(ofFrame: player.frame)
+final class Follower {
+	/// Whose follower this is; once it's gone, so is the follower.
+	fileprivate weak var owner: AnyObject?
+	fileprivate weak var view: NSView?
+	fileprivate let update: @MainActor (_ playing: Bool) -> Void
+	private let hub: PlayheadHub
+
+	/// `view` hosts the display link; pass nil when the owner isn't a view.
+	init(owner: AnyObject, view: NSView?, player: VideoPlayer, update: @escaping @MainActor (_ playing: Bool) -> Void) {
+		self.owner = owner
+		self.view = view
+		self.update = update
+		hub = PlayheadHub.shared(for: player)
+		hub.add(self)
+	}
+
+	func cancel() { hub.remove(self) }
+}
+
+/// One per player: a single observation and a single display link for every follower, so a
+/// frame step wakes everything that shows the playhead in one pass.
+@MainActor
+private final class PlayheadHub: NSObject {
+	private static var hubs: [ObjectIdentifier: PlayheadHub] = [:]
+
+	static func shared(for player: VideoPlayer) -> PlayheadHub {
+		if let hub = hubs[ObjectIdentifier(player)] { return hub }
+		let hub = PlayheadHub(player: player)
+		hubs[ObjectIdentifier(player)] = hub
+		return hub
+	}
+
+	private let player: VideoPlayer
+	private var followers: [Follower] = []
+	private var watcher: Watcher?
+	private var link: CADisplayLink?
+
+	private init(player: VideoPlayer) {
+		self.player = player
+		super.init()
+	}
+
+	func add(_ follower: Follower) {
+		followers.append(follower)
+		if watcher == nil {
+			watcher = Watcher { [weak self] in self?.changed() }
+		} else {
+			follower.update(player.isPlaying)
+		}
+	}
+
+	func remove(_ follower: Follower) {
+		followers.removeAll { $0 === follower }
+		guard followers.isEmpty else { return }
+		watcher?.cancel()
+		watcher = nil
+		stopLink()
+		Self.hubs[ObjectIdentifier(player)] = nil
+	}
+
+	private func changed() {
+		followers.removeAll { $0.owner == nil }
+		if player.isPlaying {
+			// Tracks only isPlaying: playback's own changes don't wake this.
+			startLink()
+		} else {
+			stopLink()
+			_ = player.frame
+			for follower in followers { follower.update(false) }
+		}
+	}
+
+	private func startLink() {
+		guard link == nil, let view = followers.lazy.compactMap(\.view).first(where: { $0.window != nil }) ?? followers.lazy.compactMap(\.view).first else { return }
+		let link = view.displayLink(target: self, selector: #selector(tick))
+		link.add(to: .main, forMode: .common)
+		self.link = link
+		tick()
+	}
+
+	private func stopLink() {
+		link?.invalidate()
+		link = nil
+	}
+
+	@objc private func tick() {
+		let playing = player.isPlaying
+		for follower in followers { follower.update(playing) }
+	}
 }
 
 // MARK: - Playhead
@@ -63,7 +153,7 @@ struct PlayheadLayer: NSViewRepresentable {
 final class PlayheadView: NSView {
 	private let progress = CALayer()
 	private let knob = CALayer()
-	private var watcher: Watcher?
+	private var follower: Follower?
 	private var player: VideoPlayer?
 	private var timing = Timing(fps: 30)
 	private var duration = 1.0
@@ -98,15 +188,17 @@ final class PlayheadView: NSView {
 		self.duration = max(duration, 0.001)
 		guard self.player !== player else { return place() }
 		self.player = player
-		watcher?.cancel()
-		watcher = Watcher { [weak self] in
+		follower?.cancel()
+		follower = Follower(owner: self, view: self, player: player) { [weak self] _ in
 			guard let self, let player = self.player else { return }
-			self.fraction = playheadTime(player, self.timing) / self.duration
+			let fraction = player.liveTime / self.duration
+			guard fraction != self.fraction else { return }
+			self.fraction = fraction
 			self.place()
 		}
 	}
 
-	func stop() { watcher?.cancel() }
+	func stop() { follower?.cancel() }
 
 	override func layout() {
 		super.layout()
@@ -146,7 +238,8 @@ struct LiveText: NSViewRepresentable {
 	var template: String
 	var secondary = false
 	var size: CGFloat = NSFont.systemFontSize
-	let text: @MainActor (VideoPlayer) -> String
+	/// The text for a frame.
+	let text: @MainActor (Int) -> String
 
 	func makeNSView(context: Context) -> LiveTextView {
 		let view = LiveTextView()
@@ -170,7 +263,10 @@ struct LiveText: NSViewRepresentable {
 }
 
 final class LiveTextView: NSView {
-	private var watcher: Watcher?
+	private var follower: Follower?
+	/// While playing, text redraws at most this often: faster than this can't be read anyway.
+	private let playingInterval = 1.0 / 30
+	private var lastDraw = 0.0
 	private var player: VideoPlayer?
 	private var text = ""
 	private var font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
@@ -194,14 +290,17 @@ final class LiveTextView: NSView {
 		needsDisplay = true
 	}
 
-	func watch(_ player: VideoPlayer, _ make: @escaping @MainActor (VideoPlayer) -> String) {
+	func watch(_ player: VideoPlayer, _ make: @escaping @MainActor (Int) -> String) {
 		guard self.player !== player else { return }
 		self.player = player
-		watcher?.cancel()
-		watcher = Watcher { [weak self] in
+		follower?.cancel()
+		follower = Follower(owner: self, view: self, player: player) { [weak self] playing in
 			guard let self, let player = self.player else { return }
-			let next = make(player)
+			let now = CACurrentMediaTime()
+			if playing, now - self.lastDraw < self.playingInterval { return }
+			let next = make(player.liveFrame)
 			if next != self.text {
+				self.lastDraw = now
 				self.text = next
 				self.needsDisplay = true
 				self.setAccessibilityValue(next)
@@ -209,7 +308,7 @@ final class LiveTextView: NSView {
 		}
 	}
 
-	func stop() { watcher?.cancel() }
+	func stop() { follower?.cancel() }
 
 	override func isAccessibilityElement() -> Bool { true }
 	override func accessibilityRole() -> NSAccessibility.Role? { .staticText }

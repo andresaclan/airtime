@@ -88,11 +88,14 @@ enum DebugScript {
 		// `steps <n>`: n single-frame steps forward, each shown before the next.
 		case "steps":
 			guard let player = app.workspace?.player else { return }
-			for _ in 0..<(Int(argument) ?? 1) {
-				let target = player.frame + 1
-				player.step(1)
-				while player.presentedFrame != target { try? await Task.sleep(for: .milliseconds(1)) }
-				await Task.yield()
+			let count = Int(argument) ?? 1
+			let direction = count < 0 ? -1 : 1
+			for _ in 0..<abs(count) {
+				let target = player.frame + direction
+				player.step(direction)
+				// Await the seek rather than polling, so the loop adds no main-thread work of its own.
+				await player.settled()
+				if player.presentedFrame != target { print("[script] step missed", target, player.presentedFrame) }
 			}
 		case "quit": NSApp.terminate(nil)
 		default: print("[script] unknown step:", command)

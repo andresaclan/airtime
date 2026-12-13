@@ -65,7 +65,8 @@ private struct Transport: View {
 	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 	var body: some View {
-		GlassEffectContainer(spacing: 8) {
+		// No GlassEffectContainer: the two capsules never merge.
+		Group {
 			HStack(spacing: 12) {
 				HStack(spacing: 4) {
 					control("Previous frame (,)", "backward.frame.fill") { workspace.player.step(-1) }
@@ -81,7 +82,6 @@ private struct Transport: View {
 		}
 		.shadow(color: .black.opacity(0.2), radius: 8, y: 3)
 		.animation(reduceMotion ? nil : .snappy(duration: 0.18), value: editing)
-		.onChange(of: workspace.markOnFrame?.id) { editing = false }
 		.onReceive(NotificationCenter.default.publisher(for: .airtimeEditMark)) { _ in editing = true }
 		.help("Move controls below the video with V")
 	}
@@ -116,61 +116,90 @@ private struct MarkControls: View {
 	@Binding var editing: Bool
 
 	var body: some View {
-		switch workspace.action {
-		case .add(let step):
+		let action = workspace.action
+		let prominent = if case .add = action { true } else { false }
+		// One glass capsule whatever it holds: crossing a mark swaps the contents and tint, not
+		// the glass (building a glass view and its backdrop is the costly part).
+		controls(action)
+			// One width for Mark and Edit, so the capsule doesn't resize (and redraw) at a mark.
+			.frame(minWidth: 236, minHeight: 48, maxHeight: 48)
+			.videoGlass(tint: prominent ? Color(red: 0.0, green: 0.28, blue: 0.76).opacity(0.83) : nil, interactive: !editing)
+			// Here rather than on Transport, so crossing a mark redraws only these controls.
+			.onChange(of: workspace.markOnFrame?.id) { editing = false }
+	}
+
+	@ViewBuilder private func controls(_ action: MarkAction) -> some View {
+		if case .onFrame(_, let mark) = action, editing {
+			edit(mark).padding(.horizontal, 18)
+		} else {
+			// Mark, Edit and the choice of two marks are one view whose icons, text and actions
+			// change: crossing a mark must not build new views inside the glass, which is costly.
+			let parts = parts(action)
 			HStack(spacing: 0) {
-				markButton(step, shortcut: "M") { workspace.pressMark() }
+				part(parts.0, leading: true)
 				Divider().frame(height: 19).overlay(.white.opacity(0.4))
-				Menu {
-					let other = step == .takeoff ? landingStep : .takeoff
-					Button("Mark \(other.label(workspace.jumpType)) (\(other == .takeoff ? "T" : "L"))") { workspace.place(other.markType) }
-				} label: {
-					Image(systemName: "chevron.down").frame(width: 38, height: 42).contentShape(Rectangle())
-				}
-				.accessibilityLabel("Other Marks")
-				.menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().labelStyle(.iconOnly)
-				.frame(width: 38)
-				.overlay { Image(systemName: "chevron.down").allowsHitTesting(false) }
-				.help("Choose a different mark")
+				part(parts.1, leading: false)
 			}
-			.frame(height: 48).padding(.trailing, 5)
-			.videoGlass(tint: Color(red: 0.0, green: 0.28, blue: 0.76).opacity(0.83), interactive: true)
-		case .choose:
-			HStack(spacing: 0) {
-				markButton(landingStep, shortcut: "L") { workspace.place(.landing) }
-				Divider().frame(height: 18)
-				markButton(.takeoff, shortcut: "T") { workspace.place(.takeoff) }
-			}
-			.frame(height: 48).videoGlass()
-		case .onFrame(let step, let mark):
-			if editing {
-				edit(mark).padding(.horizontal, 18).frame(height: 48).videoGlass()
-			} else {
-				Button { editing = true } label: {
-					HStack(spacing: 10) {
-						Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(red: 0.4, green: 1, blue: 0.83))
-						Text(step.label(workspace.jumpType)).fontWeight(.semibold)
-						Divider().frame(height: 18)
-						Label("Edit", systemImage: "pencil")
-					}
-					.font(.title3).padding(.horizontal, 22).frame(minWidth: 214, minHeight: 48)
-					.contentShape(Capsule())
-				}
-				.buttonStyle(.plain).videoGlass(interactive: true).help("Edit this mark (M)")
-			}
+			.padding(.trailing, 4)
 		}
 	}
 
-	private func markButton(_ step: MarkStep, shortcut: String, action: @escaping () -> Void) -> some View {
-		Button(action: action) {
+	private struct Part {
+		var symbol: String
+		var symbolColor: Color = .white
+		var title: String
+		var shortcut: String = ""
+		var help: String
+		var accessibility: String? = nil
+		var perform: () -> Void
+	}
+
+	private func parts(_ action: MarkAction) -> (Part, Part) {
+		let type = workspace.jumpType
+		switch action {
+		case .add(let step):
+			let other = step == .takeoff ? landingStep : .takeoff
+			return (
+				Part(symbol: step.symbol, title: "Mark \(step.label(type))", shortcut: "M", help: "Mark this frame (M)") {
+					workspace.pressMark()
+				},
+				Part(symbol: "chevron.down", title: "", help: "Choose a different mark", accessibility: "Other Marks") {
+					// Built when clicked: a SwiftUI Menu here was rebuilt at every mark crossed.
+					popUpMenu([("Mark \(other.label(type)) (\(other == .takeoff ? "T" : "L"))", {
+						workspace.place(other.markType)
+					})])
+				}
+			)
+		case .onFrame(let step, _):
+			return (
+				Part(symbol: "checkmark.circle.fill", symbolColor: Color(red: 0.4, green: 1, blue: 0.83),
+					title: step.label(type), shortcut: "M", help: "Edit this mark (M)") { editing = true },
+				Part(symbol: "pencil", title: "Edit", help: "Edit this mark (M)") { editing = true }
+			)
+		case .choose:
+			return (
+				Part(symbol: landingStep.symbol, title: "Mark \(landingStep.label(type))", shortcut: "L",
+					help: "Mark this frame as \(landingStep.label(type).lowercased()) (L)") { workspace.place(.landing) },
+				Part(symbol: MarkStep.takeoff.symbol, title: "Mark \(MarkStep.takeoff.label(type))", shortcut: "T",
+					help: "Mark this frame as takeoff (T)") { workspace.place(.takeoff) }
+			)
+		}
+	}
+
+	private func part(_ part: Part, leading: Bool) -> some View {
+		Button(action: part.perform) {
 			HStack(spacing: 9) {
-				Image(systemName: step.symbol)
-				Text("Mark \(step.label(workspace.jumpType))").fontWeight(.semibold)
-				Text(shortcut).font(.caption.bold()).padding(4).overlay(RoundedRectangle(cornerRadius: 4).stroke(.white.opacity(0.55)))
+				Image(systemName: part.symbol).foregroundStyle(part.symbolColor)
+				Text(part.title).fontWeight(leading ? .semibold : .regular).fixedSize()
+				Text(part.shortcut).font(.caption.bold()).padding(part.shortcut.isEmpty ? 0 : 4)
+					.overlay(RoundedRectangle(cornerRadius: 4).stroke(.white.opacity(part.shortcut.isEmpty ? 0 : 0.55)))
 			}
-			.font(.title3).padding(.horizontal, 16).frame(minWidth: 174, minHeight: 48).contentShape(Rectangle())
+			.font(.title3).padding(.leading, leading ? 16 : 12).padding(.trailing, 12)
+			.frame(minHeight: 48).contentShape(Rectangle())
 		}
 		.buttonStyle(.plain)
+		.help(part.help)
+		.accessibilityLabel(part.accessibility ?? part.title)
 	}
 
 	private func edit(_ mark: Mark) -> some View {
@@ -209,7 +238,7 @@ private struct PlaybackInfo: View {
 				if !adjustingVolume {
 					let total = timing.durationClock(duration: workspace.info.duration)
 					LiveText(player: player, template: digitsTemplate("\(total) / \(total)")) {
-						"\(timing.clock(ofFrame: $0.frame)) / \(total)"
+						"\(timing.clock(ofFrame: $0)) / \(total)"
 					}
 				}
 				Button {
@@ -227,7 +256,7 @@ private struct PlaybackInfo: View {
 				}
 				LiveText(player: player, template: digitsTemplate("Frame \(player.lastFrame + 1)"), secondary: true,
 					size: NSFont.preferredFont(forTextStyle: .callout).pointSize) {
-					"Frame \(timing.label(ofFrame: $0.frame) + 1)"
+					"Frame \(timing.label(ofFrame: $0) + 1)"
 				}
 				Text(fpsLabel).help(fpsHelp)
 				if workspace.timeScale != 1 {
@@ -253,6 +282,27 @@ private struct PlaybackInfo: View {
 		default: "Estimated from the video track."
 		}
 	}
+}
+
+/// Shows a menu at the pointer, built now. For a menu whose button redraws often.
+@MainActor
+func popUpMenu(_ items: [(String, () -> Void)]) {
+	guard let event = NSApp.currentEvent, let view = event.window?.contentView else { return }
+	let menu = NSMenu()
+	for (title, action) in items {
+		let item = NSMenuItem(title: title, action: #selector(MenuAction.run), keyEquivalent: "")
+		let target = MenuAction(action)
+		item.target = target
+		item.representedObject = target  // the item keeps its target alive
+		menu.addItem(item)
+	}
+	NSMenu.popUpContextMenu(menu, with: event, for: view)
+}
+
+private final class MenuAction: NSObject {
+	let action: () -> Void
+	init(_ action: @escaping () -> Void) { self.action = action }
+	@objc func run() { action() }
 }
 
 /// The widest a changing number can be: every digit an 8.
@@ -282,3 +332,4 @@ struct VolumeControl: View {
 		.onHover { hovering = $0 }
 	}
 }
+

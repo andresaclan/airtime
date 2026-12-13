@@ -39,58 +39,87 @@ struct JumpReadout: View {
 	@Binding var reviewing: Bool
 
 	var body: some View {
-		let units = workspace.units
-		let active = workspace.activeUnit
-		let number = (workspace.activeUnitIndex ?? 0) + 1
-		let unpaired = workspace.unpaired
 		HStack(spacing: 14) {
-			Button {
-				reviewing.toggle()
-			} label: {
-				VStack(alignment: .leading, spacing: 0) {
-					HStack(spacing: 5) {
-						Text("Jump \(number) · Flight").font(.callout.weight(.medium))
-						Image(systemName: reviewing ? "chevron.down" : "chevron.up").font(.caption.bold())
-					}
-					.foregroundStyle(.secondary).fixedSize()
-					if let flight = active?.flight {
-						Measure(value: ms(flight.realSeconds), size: 38, weight: .bold)
-					} else {
-						Measure(value: "—", size: 38)
-					}
-				}
-				.contentShape(Rectangle())
-			}
-			.buttonStyle(.plain).help("Show or hide jump details (J)")
-			Menu {
-				let completed = units.filter { $0.flight != nil }
-				let best = bestUnit(units)
-				ForEach(Array(units.enumerated()), id: \.element.id) { i, unit in
-					let label = bestFlightLabel(unit, completed: completed, best: best)
-					let flight = unit.flight.map { "\(ms($0.realSeconds)) ms" } ?? "Incomplete"
-					Button("Jump \(i + 1) · \(flight)  \(label)") {
-						if let mark = unit.takeoff ?? unit.plant { workspace.seek(to: mark) }
-					}
-				}
-				if !unpaired.isEmpty {
-					Section("Unpaired Marks") {
-						ForEach(unpaired) { mark in
-							Button("\(workspace.markName(mark)) · \(formatClock(mark.time))") { workspace.seek(to: mark) }
-						}
-					}
-				}
-			} label: {
-				Image(systemName: unpaired.isEmpty ? "list.bullet" : "exclamationmark.triangle")
-			}
-			.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(workspace.marks.isEmpty)
-			.help(unpaired.isEmpty ? "Go to jump" : "\(unpaired.count) unpaired marks")
-			Button("Undo", systemImage: "arrow.uturn.backward") { workspace.undo() }
-				.disabled(workspace.history.isEmpty).help("Undo (⌘Z)")
-			if !workspace.future.isEmpty {
-				Button("Redo", systemImage: "arrow.uturn.forward") { workspace.redo() }.help("Redo (⇧⌘Z)")
-			}
+			FlightReadout(workspace: workspace, reviewing: $reviewing)
+			JumpList(workspace: workspace)
+			UndoButtons(workspace: workspace)
 		}
 		.labelStyle(.iconOnly).buttonStyle(.plain)
+	}
+}
+
+/// The jump at the playhead and its flight. The only part of the readout that changes as the
+/// playhead moves between jumps.
+private struct FlightReadout: View {
+	let workspace: Workspace
+	@Binding var reviewing: Bool
+
+	var body: some View {
+		let active = workspace.activeUnit
+		let number = (workspace.activeUnitIndex ?? 0) + 1
+		Button {
+			reviewing.toggle()
+		} label: {
+			VStack(alignment: .leading, spacing: 0) {
+				HStack(spacing: 5) {
+					Text("Jump \(number) · Flight").font(.callout.weight(.medium))
+					Image(systemName: reviewing ? "chevron.down" : "chevron.up").font(.caption.bold())
+				}
+				.foregroundStyle(.secondary).fixedSize()
+				if let flight = active?.flight {
+					Measure(value: ms(flight.realSeconds), size: 38, weight: .bold)
+				} else {
+					Measure(value: "—", size: 38)
+				}
+			}
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain).help("Show or hide jump details (J)")
+	}
+}
+
+/// Every jump, to go to one. Its menu is rebuilt only when the marks change: rebuilding a
+/// menu is costly, and the playhead moving must never do it.
+private struct JumpList: View {
+	let workspace: Workspace
+
+	var body: some View {
+		let units = workspace.units
+		let unpaired = workspace.unpaired
+		Menu {
+			let completed = units.filter { $0.flight != nil }
+			let best = bestUnit(units)
+			ForEach(Array(units.enumerated()), id: \.element.id) { i, unit in
+				let label = bestFlightLabel(unit, completed: completed, best: best)
+				let flight = unit.flight.map { "\(ms($0.realSeconds)) ms" } ?? "Incomplete"
+				Button("Jump \(i + 1) · \(flight)  \(label)") {
+					if let mark = unit.takeoff ?? unit.plant { workspace.seek(to: mark) }
+				}
+			}
+			if !unpaired.isEmpty {
+				Section("Unpaired Marks") {
+					ForEach(unpaired) { mark in
+						Button("\(workspace.markName(mark)) · \(formatClock(mark.time))") { workspace.seek(to: mark) }
+					}
+				}
+			}
+		} label: {
+			Image(systemName: unpaired.isEmpty ? "list.bullet" : "exclamationmark.triangle")
+		}
+		.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(workspace.marks.isEmpty)
+		.help(unpaired.isEmpty ? "Go to jump" : "\(unpaired.count) unpaired marks")
+	}
+}
+
+private struct UndoButtons: View {
+	let workspace: Workspace
+
+	var body: some View {
+		Button("Undo", systemImage: "arrow.uturn.backward") { workspace.undo() }
+			.disabled(workspace.history.isEmpty).help("Undo (⌘Z)")
+		if !workspace.future.isEmpty {
+			Button("Redo", systemImage: "arrow.uturn.forward") { workspace.redo() }.help("Redo (⇧⌘Z)")
+		}
 	}
 }
 

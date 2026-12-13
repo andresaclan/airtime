@@ -192,7 +192,7 @@ final class Workspace {
 		units = jumpUnits(sortedMarks, analysis)
 		unpaired = unpairedMarks(marks, units)
 		markNames = Dictionary(uniqueKeysWithValues: sortedMarks.map { ($0.id, markStep(sortedMarks, $0).label(jumpType)) })
-		refreshFrameState()
+		refreshFrameState(force: true)
 	}
 
 	// MARK: State at the playhead
@@ -214,18 +214,33 @@ final class Workspace {
 		markFrames.firstIndex(of: player.frame).map { sortedMarks[$0] }
 	}
 
+	@ObservationIgnored private var follower: Follower?
+
 	private func trackFrame() {
-		withObservationTracking { _ = player.frame } onChange: { [weak self] in
-			// Called before the change lands; read it once it has.
-			Task { @MainActor in
-				self?.refreshFrameState()
-				self?.trackFrame()
-			}
+		// Shares the views' playhead observation. While playing the state is held, and refreshed
+		// when playback stops: updating the Mark button and readout as marks fly past cost
+		// more than all of playback, and marking pauses first anyway.
+		follower = Follower(owner: self, view: nil, player: player) { [weak self] playing in
+			if !playing { self?.refreshFrameState() }
 		}
 	}
 
-	private func refreshFrameState() {
+	/// Where the last refresh found the playhead among the marks: on mark i (i), or between
+	/// marks before mark i (-i - 1). Everything below depends only on that, so a step that
+	/// stays between the same marks costs one binary search.
+	@ObservationIgnored private var placeAmongMarks: Int?
+
+	private func refreshFrameState(force: Bool = false) {
+		guard force || !player.isPlaying else { return }
 		let frame = player.frame
+		var low = 0, high = markFrames.count
+		while low < high {
+			let mid = (low + high) / 2
+			if markFrames[mid] < frame { low = mid + 1 } else { high = mid }
+		}
+		let place = low < markFrames.count && markFrames[low] == frame ? low : -low - 1
+		guard force || place != placeAmongMarks else { return }
+		placeAmongMarks = place
 		let nextAction = markAction(sortedMarks, frame: frame, timing: timing, jumpType: jumpType)
 		if nextAction != action { action = nextAction }
 		let on = markFrames.firstIndex(of: frame).map { sortedMarks[$0] }

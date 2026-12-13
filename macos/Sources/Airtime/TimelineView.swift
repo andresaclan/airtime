@@ -12,19 +12,25 @@ import SwiftUI
 struct TimelineView: View {
 	@Environment(\.colorSchemeContrast) private var contrast
 	let workspace: Workspace
-	@State private var draggingMark: String?
+	/// What the drag in progress is doing: scrubbing, or moving a pin (a click on a pin that
+	/// doesn't move goes to its mark).
+	private enum Drag: Equatable { case scrub, pin(Mark, moved: Bool) }
+	@State private var drag: Drag?
 	@State private var dragFrame: Int?
 
 	private var duration: Double { max(workspace.info.duration, 0.001) }
 
 	var body: some View {
 		let flights = workspace.analysis.intervals.filter { $0.kind == .flight }
+		let marks = workspace.sortedMarks
 		let timing = workspace.timing
 		let duration = duration
+		let draggingId: String? = if case .pin(let mark, true) = drag { mark.id } else { nil }
 		GeometryReader { geo in
 			let width = geo.size.width
 			let x = { (t: Double) -> CGFloat in CGFloat(t / duration) * width }
-			let current = workspace.markOnFrame?.id
+			// A fixed set of children: nothing here is added or removed as the playhead moves,
+			// so crossing a mark never relays out the bar.
 			ZStack(alignment: .topLeading) {
 				Canvas { context, size in
 					let track = CGRect(x: 0, y: 9, width: size.width, height: 6)
@@ -47,43 +53,50 @@ struct TimelineView: View {
 						context.draw(Text(label).font(.system(size: 10)).foregroundStyle(Theme.fgMuted), at: CGPoint(x: px, y: 28))
 						t += step
 					}
+					// Pins, drawn rather than one view each: 60 pin views made every layout of
+					// the bar walk 60 children.
+					for mark in marks {
+						let frame = draggingId == mark.id ? (dragFrame ?? timing.frame(ofMarkTime: mark.time)) : timing.frame(ofMarkTime: mark.time)
+						drawPin(mark.type, at: x(timing.startTime(ofFrame: frame)), current: false, in: &context)
+					}
 				}
 				.allowsHitTesting(false)
-				ForEach(workspace.sortedMarks) { mark in
-					let original = timing.frame(ofMarkTime: mark.time)
-					let frame = draggingMark == mark.id ? (dragFrame ?? original) : original
-					Pin(type: mark.type, current: current == mark.id)
-						.position(x: x(timing.startTime(ofFrame: frame)), y: 6)
-						.help("\(workspace.markName(mark)) · drag to move")
-						.gesture(
-							DragGesture(minimumDistance: 2, coordinateSpace: .named("timeline"))
-								.onChanged { value in
-									draggingMark = mark.id
-									let t = Double(max(0, min(width, value.location.x)) / width) * duration
-									let f = timing.clamp(timing.frame(at: t), duration: duration)
-									if !workspace.frameTaken(f, except: mark.id) {
-										dragFrame = f
-										workspace.player.scrub(to: timing.startTime(ofFrame: f))
-									}
-								}
-								.onEnded { _ in
-									if let f = dragFrame { workspace.move(mark, toFrame: f) }
-									draggingMark = nil
-									dragFrame = nil
-								}
-						)
-						.onTapGesture { workspace.seek(to: mark) }
-				}
+				CurrentPin(workspace: workspace, x: x, hidden: draggingId != nil)
 				PlayheadLayer(part: .knob, player: workspace.player, timing: timing, duration: duration,
 					increasedContrast: contrast == .increased)
 			}
 			.contentShape(Rectangle())
-			.coordinateSpace(name: "timeline")
 			.gesture(
-				DragGesture(minimumDistance: 0, coordinateSpace: .named("timeline"))
+				DragGesture(minimumDistance: 0)
 					.onChanged { value in
 						let t = Double(max(0, min(width, value.location.x)) / width) * duration
-						workspace.player.scrub(to: t)
+						if drag == nil {
+							// A press on a pin picks it up; anywhere else scrubs.
+							let hit = value.startLocation.y < 20
+								? marks.min { abs(x($0.time) - value.startLocation.x) < abs(x($1.time) - value.startLocation.x) }
+									.flatMap { abs(x($0.time) - value.startLocation.x) <= 7 ? $0 : nil }
+								: nil
+							drag = hit.map { .pin($0, moved: false) } ?? .scrub
+						}
+						switch drag {
+						case .pin(let mark, let moved):
+							guard moved || abs(value.translation.width) >= 2 else { return }
+							if !moved { drag = .pin(mark, moved: true) }
+							let f = timing.clamp(timing.frame(at: t), duration: duration)
+							if !workspace.frameTaken(f, except: mark.id) {
+								dragFrame = f
+								workspace.player.scrub(to: timing.startTime(ofFrame: f))
+							}
+						default:
+							workspace.player.scrub(to: t)
+						}
+					}
+					.onEnded { _ in
+						if case .pin(let mark, let moved) = drag {
+							if moved, let f = dragFrame { workspace.move(mark, toFrame: f) } else if !moved { workspace.seek(to: mark) }
+						}
+						drag = nil
+						dragFrame = nil
 					}
 			)
 			.accessibilityHidden(true)
@@ -112,6 +125,35 @@ private struct TimelineAccessibility: View {
 			.accessibilityValue(NSWorkspace.shared.isVoiceOverEnabled ? formatClock(player.time) : "")
 			.accessibilityAdjustableAction { player.step($0 == .increment ? 1 : -1) }
 	}
+}
+
+/// The mark under the playhead, drawn larger over its pin. Its own view, always present, so
+/// landing on or leaving a mark redraws this alone.
+private struct CurrentPin: View {
+	let workspace: Workspace
+	let x: (Double) -> CGFloat
+	var hidden: Bool
+
+	var body: some View {
+		let mark = workspace.markOnFrame
+		Pin(type: mark?.type ?? .takeoff, current: true)
+			.position(x: mark.map { x(workspace.timing.startTime(ofFrame: workspace.timing.frame(ofMarkTime: $0.time))) } ?? 0, y: 6)
+			.opacity(mark == nil || hidden ? 0 : 1)
+			.allowsHitTesting(false)
+	}
+}
+
+private func drawPin(_ type: MarkType, at x: CGFloat, current: Bool, in context: inout GraphicsContext) {
+	let color = type == .takeoff ? Theme.takeoff : Theme.landing
+	var head = Path()
+	if type == .takeoff {
+		head.move(to: CGPoint(x: x, y: 0)); head.addLine(to: CGPoint(x: x + 6, y: 7)); head.addLine(to: CGPoint(x: x - 6, y: 7))
+	} else {
+		head.move(to: CGPoint(x: x - 6, y: 0)); head.addLine(to: CGPoint(x: x + 6, y: 0)); head.addLine(to: CGPoint(x: x, y: 7))
+	}
+	head.closeSubpath()
+	context.fill(head, with: .color(color))
+	context.fill(Path(CGRect(x: x - 0.75, y: 6, width: 1.5, height: 12)), with: .color(color))
 }
 
 private struct Pin: View {

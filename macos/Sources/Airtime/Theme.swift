@@ -54,28 +54,52 @@ private struct VideoGlass: ViewModifier {
 				content.background(tint == nil ? Color.black : Color(red: 0, green: 0.23, blue: 0.64), in: Capsule())
 					.overlay(Capsule().strokeBorder(.white, lineWidth: contrast == .increased ? 2 : 1))
 			} else {
-				// Clear glass samples the actual picture. Its tint is suppressed in
-				// inactive windows, so provide a contrast floor below the symbols too.
-				content
-					.background {
-						Capsule().fill(tint ?? .black.opacity(0.56))
-							.overlay {
-								Capsule().fill(LinearGradient(colors: [.white.opacity(0.16), .clear, .white.opacity(0.045)],
-									startPoint: .top, endPoint: .bottom))
-							}
-					}
-					.overlay {
-						// Preserve the edge of the glass against pure black letterboxing.
-						Capsule().strokeBorder(
-							LinearGradient(colors: [.white.opacity(0.64), .white.opacity(0.12), .white.opacity(0.42)],
-								startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-							.allowsHitTesting(false)
-					}
-					.glassEffect(.clear.interactive(interactive && !reduceMotion), in: Capsule())
+				// The glass is its own view behind the content, not an effect on it: then a
+				// label changing (Mark → Edit at every mark) leaves the glass alone instead of
+				// rebuilding it.
+				content.background { VideoGlassCapsule(tint: tint, interactive: interactive && !reduceMotion) }
 			}
 		}
 		.foregroundStyle(.white)
 		.environment(\.colorScheme, .dark)
+	}
+}
+
+/// Clear glass samples the actual picture. Its tint is suppressed in inactive windows, so a
+/// fill above it provides a contrast floor for the symbols too. The glass itself depends on
+/// nothing that changes, so a new tint (Mark → Edit) repaints only the fill.
+private struct VideoGlassCapsule: View {
+	var tint: Color?
+	var interactive: Bool
+
+	var body: some View {
+		ZStack {
+			GlassLayer(interactive: interactive)
+			Capsule().fill(tint ?? .black.opacity(0.56))
+			GlassSheen()
+		}
+		.environment(\.colorScheme, .dark)
+	}
+}
+
+private struct GlassLayer: View {
+	var interactive: Bool
+
+	var body: some View {
+		Color.clear.glassEffect(.clear.interactive(interactive), in: Capsule())
+	}
+}
+
+private struct GlassSheen: View {
+	var body: some View {
+		Capsule().fill(LinearGradient(colors: [.white.opacity(0.16), .clear, .white.opacity(0.045)],
+			startPoint: .top, endPoint: .bottom))
+			.overlay {
+				// Preserve the edge of the glass against pure black letterboxing.
+				Capsule().strokeBorder(
+					LinearGradient(colors: [.white.opacity(0.64), .white.opacity(0.12), .white.opacity(0.42)],
+						startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+			}
 	}
 }
 
