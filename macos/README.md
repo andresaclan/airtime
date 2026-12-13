@@ -15,7 +15,13 @@ macos/scripts/bundle.sh --install  # and copies it to /Applications
 open macos/build/Airtime.app
 ```
 
-The app needs macOS 15 and Xcode (or the Swift 6 toolchain). `swift run Airtime [video]` also works for quick checks.
+The app needs macOS 26 or later and Xcode 26 or later. `swift run Airtime [video]` also works for quick checks.
+
+## Marking and review
+
+Open a video or drag it into the window. Use **←** and **→** to step, **M** to mark the suggested step or edit a mark, and **T** or **L** to choose the mark yourself. Press **V** to move the controls below the video when you need to see the bottom of the picture.
+
+Click the flight time or press **J** to compare the marked frames. Each picture goes back to its mark. **A** switches between video and results. Use **Session Info** to change the jump type, recording date, slow-motion factor, title or notes. **⌘S** saves the session.
 
 ## Scrubbing and stepping
 
@@ -55,14 +61,20 @@ swift run -c release frame-check --bench clip.mov
 
 ### Looking at the UI without taking focus
 
-`AIRTIME_SCRIPT=steps.txt` makes the app run a script of steps and render its own window to PNG files. It draws the exact decoded frame where the video layer is. This needs no screen recording permission, and the app never comes to the front. `AIRTIME_DATA_DIR` keeps test sessions away from your real ones.
+`AIRTIME_SCRIPT=steps.txt` makes the app run a script of steps and render its own window to PNG files. It uses ScreenCaptureKit to capture only its own window, including the video and Liquid Glass. It falls back to drawing the views and decoded frame if that capture is unavailable. This needs no screen recording permission, and the app never comes to the front. `AIRTIME_DATA_DIR` keeps test sessions away from your real ones.
 
 ```text
+appearance light
 size 1280x760
 import ../src/lib/session/fixtures/export-v3.json
 open /tmp/airtime-test/clip60.mp4
-key ....................m............m
+key ....................t............l
+wait 400
 snap /tmp/airtime-shots/player.png
+key j
+wait 500
+snap /tmp/airtime-shots/detail.png
+appearance dark
 key a
 snap /tmp/airtime-shots/results.png
 quit

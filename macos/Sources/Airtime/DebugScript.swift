@@ -1,13 +1,14 @@
 import AVFoundation
 import AirtimeKit
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 
 /// Drives the app from a script and renders its window to PNGs, for checking the UI without a
 /// screen recording permission or taking focus: `AIRTIME_SCRIPT=steps.txt open -g Airtime.app`.
 ///
 /// One step per line: `open <video>`, `import <export.json>`, `key <characters>`, `keycode <n>`,
-/// `wait <ms>`, `snap <file.png>`, `screen home|player|results`, `sessions list|trends`,
+/// `appearance light|dark|system`, `detail`, `info`, `wait <ms>`, `snap <file.png>`, `screen home|player|results`, `sessions list|trends`,
 /// `keybinds`, `dismiss`, `save`, `frame <n>`, `size <w>x<h>`, `log <text>`, `quit`.
 @MainActor
 enum DebugScript {
@@ -28,6 +29,14 @@ enum DebugScript {
 
 	private static func run(_ command: String, _ argument: String, app: AppModel) async {
 		switch command {
+		case "appearance":
+			switch argument {
+			case "light": NSApp.appearance = NSAppearance(named: .aqua)
+			case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+			default: NSApp.appearance = nil
+			}
+		case "detail": NotificationCenter.default.post(name: .airtimeJumpDetail, object: nil)
+		case "info": app.showInfo = true
 		case "open": await app.open(URL(fileURLWithPath: argument))
 		case "import":
 			_ = try? app.store.importBackup(Data(contentsOf: URL(fileURLWithPath: argument)))
@@ -55,11 +64,10 @@ enum DebugScript {
 		case "add-folder": app.store.updateLibrary { $0.folders.append(argument) }
 		case "saved-results": if let first = app.sessions.first { app.screen = .savedResults(first.id) }
 		case "sessions":
-			app.sessionsTab = argument == "trends" ? .trends : .list
-			app.showSessions = true
+			app.goHome(argument == "trends" ? .trends : .sessions)
 		case "keybinds": app.showKeybinds = true
 		case "dismiss":
-			app.showSessions = false
+			app.showInfo = false
 			app.showKeybinds = false
 		case "save": app.save()
 		case "frame": await app.workspace?.player.seek(toFrame: Int(argument) ?? 0)
@@ -98,6 +106,13 @@ enum DebugScript {
 	private static func snap(to path: String, app: AppModel) async {
 		try? await Task.sleep(for: .milliseconds(150))
 		guard let window = mainWindow, let content = window.contentView?.superview ?? window.contentView else { return }
+		// The compositor draws Liquid Glass and AVPlayerLayer outside cacheDisplay.
+		// Limit capture to this process and window, even when another app covers it.
+		if let png = await windowImage(window) {
+			try? png.write(to: URL(fileURLWithPath: path))
+			print("[script] snap", path, state(app))
+			return
+		}
 		let bounds = content.bounds
 		guard let rep = content.bitmapImageRepForCachingDisplay(in: bounds) else { return }
 		content.cacheDisplay(in: bounds, to: rep)
@@ -125,6 +140,24 @@ enum DebugScript {
 		guard let tiff = composite.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { return }
 		try? png.write(to: URL(fileURLWithPath: path))
 		print("[script] snap", path, state(app))
+	}
+
+	private static func windowImage(_ window: NSWindow) async -> Data? {
+		do {
+			let own = try await SCShareableContent.currentProcess
+			guard let source = own.windows.first(where: { $0.windowID == window.windowNumber }) else { return nil }
+			let filter = SCContentFilter(desktopIndependentWindow: source)
+			let config = SCScreenshotConfiguration()
+			config.showsCursor = false
+			config.ignoreShadows = true
+			config.dynamicRange = .sdr
+			let capture = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
+			guard let image = capture.sdrImage else { return nil }
+			return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+		} catch {
+			print("[script] falling back to view drawing:", error)
+			return nil
+		}
 	}
 
 	private static func currentFrame(_ workspace: Workspace) async -> CGImage? {
