@@ -25,6 +25,8 @@ const QUIET_MS = 60;
 const MAX_SETTLE_MS = 300;
 /** How long a corrected frame has to replace a different one presented over it. */
 const REPAINT_MS = 150;
+/** Videos waiting to repaint, whose picture is about to change. */
+const repainting = new WeakSet<HTMLVideoElement>();
 
 function supportsFrameCallbacks(video: HTMLVideoElement): video is FrameCallbackVideo {
 	return 'requestVideoFrameCallback' in video;
@@ -54,8 +56,10 @@ export async function settledDisplayedFrame(
 	const start = performance.now();
 	while (performance.now() - start < MAX_SETTLE_MS) {
 		const quietFor = performance.now() - (presentedAt.get(video) ?? -Infinity);
-		if (quietFor >= QUIET_MS) break;
-		await new Promise((resolve) => setTimeout(resolve, QUIET_MS - quietFor));
+		if (quietFor >= QUIET_MS && !repainting.has(video)) break;
+		await new Promise((resolve) =>
+			setTimeout(resolve, Math.max(QUIET_MS - quietFor, QUIET_MS / 4))
+		);
 	}
 	return displayedFrame(video, timing);
 }
@@ -108,12 +112,17 @@ export function trackPresentedFrames(
 	const endCorrection = () => {
 		correction = null;
 		clearTimeout(repaintTimer);
+		repainting.delete(video);
 	};
 	const repaintLater = () => {
 		clearTimeout(repaintTimer);
-		if (correction?.picture != null) repaintTimer = setTimeout(repaint, REPAINT_MS);
+		repainting.delete(video);
+		if (correction?.picture == null) return;
+		repainting.add(video);
+		repaintTimer = setTimeout(repaint, REPAINT_MS);
 	};
 	const repaint = () => {
+		repainting.delete(video);
 		// Still landing: `seeked` starts the wait again.
 		if (correction?.picture == null || !video.paused || video.seeking || seekPending(video)) return;
 		const { time, timing, picture } = correction;
