@@ -156,7 +156,7 @@ enum Keys {
 		case 115: Task { await player.seek(toFrame: 0) }; return true  // Home
 		case 119: Task { await player.seek(toFrame: player.lastFrame) }; return true  // End
 		case 51, 117:  // delete, forward delete
-			if let mark = workspace.markOnFrame { workspace.remove(mark) }
+			if let mark = workspace.markAtPlayhead() { workspace.remove(mark) }
 			return true
 		default: break
 		}

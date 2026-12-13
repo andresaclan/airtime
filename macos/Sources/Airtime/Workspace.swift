@@ -13,11 +13,11 @@ final class Workspace {
 	private(set) var info: VideoInfo
 	private(set) var fingerprint: String
 
-	var marks: [Mark] = [] { didSet { changed() } }
+	var marks: [Mark] = [] { didSet { derive(); changed() } }
 	var title = "" { didSet { changed() } }
 	var notes = "" { didSet { changed() } }
-	var jumpType: JumpType? = defaultJumpType { didSet { changed() } }
-	var timeScale = 1.0 { didSet { changed() } }
+	var jumpType: JumpType? = defaultJumpType { didSet { derive(); changed() } }
+	var timeScale = 1.0 { didSet { derive(); changed() } }
 	var recordedAt = "" { didSet { changed() } }
 
 	private(set) var history: [[Mark]] = []
@@ -45,6 +45,8 @@ final class Workspace {
 		recordedAt = ISODate.string(info.creationDate ?? info.lastModified)
 		restoring = false
 		baseline = signature
+		derive()
+		trackFrame()
 	}
 
 	var timing: Timing { info.timing }
@@ -175,8 +177,65 @@ final class Workspace {
 
 	// MARK: Marks
 
-	var analysis: Analysis { analyzeMarks(sortMarks(marks), timing: timing, timeScale: timeScale, jumpType: jumpType) }
-	var units: [JumpUnit] { jumpUnits(sortMarks(marks), analysis) }
+	// Derived once per edit, not per frame: views read these on every redraw.
+	private(set) var sortedMarks: [Mark] = []
+	private(set) var analysis = analyzeMarks([], timing: Timing(fps: 30))
+	private(set) var units: [JumpUnit] = []
+	private(set) var unpaired: [Mark] = []
+	@ObservationIgnored private var markFrames: [Int] = []
+	@ObservationIgnored private var markNames: [String: String] = [:]
+
+	private func derive() {
+		sortedMarks = sortMarks(marks)
+		markFrames = sortedMarks.map { timing.frame(ofMarkTime: $0.time) }
+		analysis = analyzeMarks(sortedMarks, timing: timing, timeScale: timeScale, jumpType: jumpType)
+		units = jumpUnits(sortedMarks, analysis)
+		unpaired = unpairedMarks(marks, units)
+		markNames = Dictionary(uniqueKeysWithValues: sortedMarks.map { ($0.id, markStep(sortedMarks, $0).label(jumpType)) })
+		refreshFrameState()
+	}
+
+	// MARK: State at the playhead
+
+	// Stored, and assigned only when they change, so a view that shows them redraws when the
+	// answer changes, not on every frame of playback or stepping.
+	private(set) var action: MarkAction = .choose
+	private(set) var markOnFrame: Mark?
+	private(set) var activeUnitIndex: Int?
+	/// The step a mark from the "other marks" menu would be: a landing after a takeoff,
+	/// otherwise a plant step.
+	private(set) var landingStep: MarkStep = .plant
+
+	var activeUnit: JumpUnit? { activeUnitIndex.map { units[$0] } }
+
+	/// The mark on the frame on screen, worked out now: for key handling, which can't wait for
+	/// the stored state to catch up with a step pressed a moment before.
+	func markAtPlayhead() -> Mark? {
+		markFrames.firstIndex(of: player.frame).map { sortedMarks[$0] }
+	}
+
+	private func trackFrame() {
+		withObservationTracking { _ = player.frame } onChange: { [weak self] in
+			// Called before the change lands; read it once it has.
+			Task { @MainActor in
+				self?.refreshFrameState()
+				self?.trackFrame()
+			}
+		}
+	}
+
+	private func refreshFrameState() {
+		let frame = player.frame
+		let nextAction = markAction(sortedMarks, frame: frame, timing: timing, jumpType: jumpType)
+		if nextAction != action { action = nextAction }
+		let on = markFrames.firstIndex(of: frame).map { sortedMarks[$0] }
+		if on != markOnFrame { markOnFrame = on }
+		let active = unitAt(units, frame: frame, timing: timing).flatMap { unit in units.firstIndex { $0.id == unit.id } }
+		if active != activeUnitIndex { activeUnitIndex = active }
+		let before = markFrames.lastIndex { $0 < frame }.map { sortedMarks[$0] }
+		let landing: MarkStep = before?.type == .takeoff ? .landing : .plant
+		if landing != landingStep { landingStep = landing }
+	}
 
 	func commit(_ next: [Mark]) {
 		// Each newly measured jump counts towards retiring the marking hint.
@@ -205,10 +264,6 @@ final class Workspace {
 		marks.contains { $0.id != id && timing.frame(ofMarkTime: $0.time) == frame }
 	}
 
-	/// The mark on the frame on screen.
-	var markOnFrame: Mark? { marks.first { timing.frame(ofMarkTime: $0.time) == player.frame } }
-
-	var action: MarkAction { markAction(marks, frame: player.frame, timing: timing, jumpType: jumpType) }
 
 	@ObservationIgnored private var markChain: Task<Void, Never>?
 
@@ -290,5 +345,5 @@ final class Workspace {
 		if let target { seek(to: target) }
 	}
 
-	func markName(_ mark: Mark) -> String { markStep(marks, mark).label(jumpType) }
+	func markName(_ mark: Mark) -> String { markNames[mark.id] ?? markStep(marks, mark).label(jumpType) }
 }

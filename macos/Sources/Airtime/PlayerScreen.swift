@@ -193,11 +193,7 @@ private struct MarkControls: View {
 		.buttonStyle(.plain)
 	}
 
-	private var landingStep: MarkStep {
-		let frame = workspace.player.frame
-		let before = sortMarks(workspace.marks).last { workspace.timing.frame(ofMarkTime: $0.time) < frame }
-		return before?.type == .takeoff ? .landing : .plant
-	}
+	private var landingStep: MarkStep { workspace.landingStep }
 }
 
 private struct PlaybackInfo: View {
@@ -211,8 +207,10 @@ private struct PlaybackInfo: View {
 		VStack(alignment: .trailing, spacing: 8) {
 			HStack(spacing: 12) {
 				if !adjustingVolume {
-					Text("\(timing.clock(ofFrame: player.frame)) / \(timing.durationClock(duration: workspace.info.duration))")
-						.monospacedDigit()
+					let total = timing.durationClock(duration: workspace.info.duration)
+					LiveText(player: player, template: digitsTemplate("\(total) / \(total)")) {
+						"\(timing.clock(ofFrame: $0.frame)) / \(total)"
+					}
 				}
 				Button {
 					let speeds: [Float] = [1, 0.5, 0.25]
@@ -227,7 +225,10 @@ private struct PlaybackInfo: View {
 				if zoom > 1.01 {
 					Button("Reset \(Int((zoom * 100).rounded()))%") { zoom = 1 }
 				}
-				Text("Frame \(timing.label(ofFrame: player.frame) + 1)").monospacedDigit()
+				LiveText(player: player, template: digitsTemplate("Frame \(player.lastFrame + 1)"), secondary: true,
+					size: NSFont.preferredFont(forTextStyle: .callout).pointSize) {
+					"Frame \(timing.label(ofFrame: $0.frame) + 1)"
+				}
 				Text(fpsLabel).help(fpsHelp)
 				if workspace.timeScale != 1 {
 					Text("\(Int(1 / workspace.timeScale))× slow motion").help("Change the slow-motion factor in Session Info.")
@@ -252,6 +253,11 @@ private struct PlaybackInfo: View {
 		default: "Estimated from the video track."
 		}
 	}
+}
+
+/// The widest a changing number can be: every digit an 8.
+private func digitsTemplate(_ text: String) -> String {
+	String(text.map { $0.isNumber ? "8" : $0 })
 }
 
 struct VolumeControl: View {

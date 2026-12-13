@@ -1,10 +1,14 @@
 import AirtimeKit
+import AirtimePlayer
 import SwiftUI
 
 // MARK: - Timeline
 
 /// The scrub bar: a drag scrubs (exact frame, chased), marks sit on it as pins that can be
 /// dragged to another frame, and seconds are ticked underneath.
+///
+/// Only `Playhead` reads the player's frame and time. The track, ticks, flights and pins
+/// redraw when the marks change, not on every frame of playback.
 struct TimelineView: View {
 	@Environment(\.colorSchemeContrast) private var contrast
 	let workspace: Workspace
@@ -15,17 +19,20 @@ struct TimelineView: View {
 
 	var body: some View {
 		let flights = workspace.analysis.intervals.filter { $0.kind == .flight }
-		let pins = workspace.marks.map { ($0, workspace.markName($0)) }
+		let timing = workspace.timing
+		let duration = duration
 		GeometryReader { geo in
 			let width = geo.size.width
 			let x = { (t: Double) -> CGFloat in CGFloat(t / duration) * width }
 			let current = workspace.markOnFrame?.id
-			let playhead = x(workspace.player.isPlaying ? workspace.player.time : workspace.timing.startTime(ofFrame: workspace.player.frame))
 			ZStack(alignment: .topLeading) {
 				Canvas { context, size in
 					let track = CGRect(x: 0, y: 9, width: size.width, height: 6)
 					context.fill(Path(roundedRect: track, cornerRadius: 3), with: .color(Theme.fg.opacity(contrast == .increased ? 0.35 : 0.17)))
-					context.fill(Path(roundedRect: CGRect(x: 0, y: 9, width: playhead, height: 6), cornerRadius: 3), with: .color(Theme.fg.opacity(contrast == .increased ? 0.75 : 0.32)))
+				}
+				PlayheadLayer(part: .progress, player: workspace.player, timing: timing, duration: duration,
+					increasedContrast: contrast == .increased)
+				Canvas { context, size in
 					// Flights as brighter spans.
 					for interval in flights {
 						let a = x(interval.from.time), b = x(interval.to.time)
@@ -41,21 +48,22 @@ struct TimelineView: View {
 						t += step
 					}
 				}
-				ForEach(pins, id: \.0.id) { mark, name in
-					let original = workspace.timing.frame(ofMarkTime: mark.time)
+				.allowsHitTesting(false)
+				ForEach(workspace.sortedMarks) { mark in
+					let original = timing.frame(ofMarkTime: mark.time)
 					let frame = draggingMark == mark.id ? (dragFrame ?? original) : original
 					Pin(type: mark.type, current: current == mark.id)
-						.position(x: x(workspace.timing.startTime(ofFrame: frame)), y: 6)
-						.help("\(name) · drag to move")
+						.position(x: x(timing.startTime(ofFrame: frame)), y: 6)
+						.help("\(workspace.markName(mark)) · drag to move")
 						.gesture(
 							DragGesture(minimumDistance: 2, coordinateSpace: .named("timeline"))
 								.onChanged { value in
 									draggingMark = mark.id
 									let t = Double(max(0, min(width, value.location.x)) / width) * duration
-									let f = workspace.timing.clamp(workspace.timing.frame(at: t), duration: duration)
+									let f = timing.clamp(timing.frame(at: t), duration: duration)
 									if !workspace.frameTaken(f, except: mark.id) {
 										dragFrame = f
-										workspace.player.scrub(to: workspace.timing.startTime(ofFrame: f))
+										workspace.player.scrub(to: timing.startTime(ofFrame: f))
 									}
 								}
 								.onEnded { _ in
@@ -66,12 +74,8 @@ struct TimelineView: View {
 						)
 						.onTapGesture { workspace.seek(to: mark) }
 				}
-				// A capsule knob, like the system's sliders.
-				Capsule().fill(.white)
-					.overlay(Capsule().strokeBorder(.black.opacity(0.18), lineWidth: 0.5))
-					.frame(width: 7, height: 20)
-					.shadow(color: .black.opacity(0.3), radius: 2, y: 1)
-					.position(x: playhead, y: 12).allowsHitTesting(false)
+				PlayheadLayer(part: .knob, player: workspace.player, timing: timing, duration: duration,
+					increasedContrast: contrast == .increased)
 			}
 			.contentShape(Rectangle())
 			.coordinateSpace(name: "timeline")
@@ -82,10 +86,8 @@ struct TimelineView: View {
 						workspace.player.scrub(to: t)
 					}
 			)
-			.accessibilityElement()
-			.accessibilityLabel("Video timeline")
-			.accessibilityValue(formatClock(workspace.player.time))
-			.accessibilityAdjustableAction { workspace.player.step($0 == .increment ? 1 : -1) }
+			.accessibilityHidden(true)
+			.overlay { TimelineAccessibility(player: workspace.player) }
 		}
 	}
 
@@ -94,6 +96,21 @@ struct TimelineView: View {
 			return step
 		}
 		return 600
+	}
+}
+
+/// The timeline as VoiceOver sees it. Kept apart because its value follows the playhead; it
+/// only reads the playhead while VoiceOver is on, so playback doesn't redraw it otherwise.
+private struct TimelineAccessibility: View {
+	let player: VideoPlayer
+
+	var body: some View {
+		Color.clear
+			.allowsHitTesting(false)
+			.accessibilityElement()
+			.accessibilityLabel("Video timeline")
+			.accessibilityValue(NSWorkspace.shared.isVoiceOverEnabled ? formatClock(player.time) : "")
+			.accessibilityAdjustableAction { player.step($0 == .increment ? 1 : -1) }
 	}
 }
 

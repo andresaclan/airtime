@@ -77,9 +77,39 @@ enum DebugScript {
 				window.setContentSize(NSSize(width: dims[0], height: dims[1]))
 			}
 		case "log": print("[script]", argument, state(app))
+		// `cpu <label>`: main-thread CPU (the UI's cost) and wall time since the last `cpu` step.
+		case "cpu":
+			let now = (mainThreadCPU(), Date())
+			if let last = cpuMark {
+				print(String(format: "[script] cpu %@ main %.0f ms over %.0f ms wall", argument, (now.0 - last.0) * 1000, now.1.timeIntervalSince(last.1) * 1000))
+			}
+			cpuMark = now
+		case "play": app.workspace?.player.togglePlay()
+		// `steps <n>`: n single-frame steps forward, each shown before the next.
+		case "steps":
+			guard let player = app.workspace?.player else { return }
+			for _ in 0..<(Int(argument) ?? 1) {
+				let target = player.frame + 1
+				player.step(1)
+				while player.presentedFrame != target { try? await Task.sleep(for: .milliseconds(1)) }
+				await Task.yield()
+			}
 		case "quit": NSApp.terminate(nil)
 		default: print("[script] unknown step:", command)
 		}
+	}
+
+	private static var cpuMark: (Double, Date)?
+
+	private static func mainThreadCPU() -> Double {
+		var info = thread_basic_info()
+		var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+		let thread = pthread_mach_thread_np(pthread_self())
+		let result = withUnsafeMutablePointer(to: &info) {
+			$0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count) }
+		}
+		guard result == KERN_SUCCESS else { return 0 }
+		return Double(info.user_time.seconds + info.system_time.seconds) + Double(info.user_time.microseconds + info.system_time.microseconds) / 1e6
 	}
 
 	private static func state(_ app: AppModel) -> String {

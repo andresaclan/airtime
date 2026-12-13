@@ -40,9 +40,9 @@ struct JumpReadout: View {
 
 	var body: some View {
 		let units = workspace.units
-		let active = unitAt(units, frame: workspace.player.frame, timing: workspace.timing)
-		let number = (units.firstIndex { $0.id == active?.id } ?? 0) + 1
-		let unpaired = unpairedMarks(workspace.marks, units)
+		let active = workspace.activeUnit
+		let number = (workspace.activeUnitIndex ?? 0) + 1
+		let unpaired = workspace.unpaired
 		HStack(spacing: 14) {
 			Button {
 				reviewing.toggle()
@@ -100,7 +100,7 @@ struct JumpPanel: View {
 
 	var body: some View {
 		let units = workspace.units
-		let active = unitAt(units, frame: workspace.player.frame, timing: workspace.timing)
+		let active = workspace.activeUnit
 		let completed = units.filter { $0.flight != nil }
 		HStack(spacing: 26) {
 			VStack(alignment: .leading, spacing: 6) {
