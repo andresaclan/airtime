@@ -3,8 +3,10 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
 	testDir: './tests/frame-stepping',
 	testMatch: '**/*.spec.ts',
-	fullyParallel: false,
-	workers: 1,
+	// Every case launches its own browser, so cases are independent. The walks
+	// mostly wait out the oracle's settle window, which leaves the CPU idle.
+	fullyParallel: true,
+	workers: Number(process.env.FRAME_WORKERS ?? 4),
 	// A flaky result is a regression to investigate, not a green rerun.
 	retries: 0,
 	forbidOnly: !!process.env.CI,

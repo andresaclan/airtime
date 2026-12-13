@@ -78,9 +78,10 @@ so no window takes focus. The video is muted before each batch: iOS only plays
 video without a real tap while muted, and the oracle reads pictures, not sound.
 
 With `--post-status`, a clean and pushed `HEAD` gets an `ios-frames` commit status
-(`success` or `failure`, with the iOS version and case count), and a `verify` job
-that already failed on that commit is re-run. CI's `verify` job runs
-`scripts/check-ios-frames.ts` on pull requests: it passes when no playback file
+(`success` or `failure`, with the iOS version and case count), and a `native iOS
+receipt` job that already failed on that commit is re-run (GitHub re-runs `verify`
+with it). That job runs `scripts/check-ios-frames.ts` on pull requests, beside the
+browser matrix, and `verify` requires it: it passes when no playback file
 changed (the pathspecs are listed there; unit tests are excluded), or when a commit
 in the pull request has a passing `ios-frames` status and no playback file changed
 after it. A merge from `main` that doesn't touch playback keeps the receipt.
@@ -94,8 +95,11 @@ Simulator testing still does not exercise a phone's hardware decoder. A physical
 iOS gate requires a dedicated device or an external device service; do not report
 mobile WebKit results as a physical iPhone pass.
 
-Playwright cases use fresh browser processes; macOS Safari uses fresh WebDriver
-sessions. Native iOS retains one owned session because repeated session creation
+Playwright cases use fresh browser processes, so they run in parallel
+(`FRAME_WORKERS`, default 4); macOS Safari uses fresh WebDriver sessions, one at a
+time. Playwright and macOS Safari send input natively, then run `expectFrame` inside
+the page (`settle` in `contract.ts`): the same oracle as the iOS batch, without a
+driver round trip for every sample. Native iOS retains one owned session because repeated session creation
 can race Safari's RWI application handoff. Each iOS case navigates through a blank
 document to tear down its old player/decoder before loading the app again.
 Replacing a file within one running app is also exercised explicitly.

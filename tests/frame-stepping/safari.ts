@@ -15,6 +15,7 @@ import {
 	interact,
 	replace,
 	expectFrame,
+	settled,
 	type FramePage
 } from './contract';
 
@@ -76,6 +77,13 @@ function adapter(driver: WebDriver, stage: (label: string) => void): FramePage {
 					}
 				}
 			: {}),
+		// One script per step instead of a WebDriver round trip per sample.
+		settle: async (fixture, index) => {
+			stage(`settle ${fixture.file} frame ${index}`);
+			return settled(
+				await driver.executeAsyncScript(browserContractScript(), 'expect', fixture, index, 'webkit')
+			);
+		},
 		goto: async (path, expectedPath = path) => {
 			stage(`navigate ${path}`);
 			console.log(`  navigate ${path}`);

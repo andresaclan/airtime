@@ -13,7 +13,7 @@
 // Don't call page.bringToFront() or context.newPage(); both bring Chrome to the
 // front. Use newBackgroundPage() for another window.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -22,7 +22,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** @param {import('playwright-core').BrowserType} chromium */
 export async function launchBackground(chromium, { width = 1400, height = 900 } = {}) {
-	const port = 9300 + Math.floor(Math.random() * 600);
 	const profile = mkdtempSync(join(tmpdir(), 'airtime-chrome-'));
 	spawnSync('open', [
 		'-g',
@@ -30,7 +29,9 @@ export async function launchBackground(chromium, { width = 1400, height = 900 } 
 		'-a',
 		'Google Chrome',
 		'--args',
-		`--remote-debugging-port=${port}`,
+		// Port 0 lets Chrome pick a free port and write it to DevToolsActivePort, so
+		// parallel launches never collide.
+		'--remote-debugging-port=0',
 		`--user-data-dir=${profile}`,
 		'--no-startup-window',
 		'--no-first-run',
@@ -47,6 +48,7 @@ export async function launchBackground(chromium, { width = 1400, height = 900 } 
 	const deadline = Date.now() + 15_000;
 	while (!endpoint && Date.now() < deadline) {
 		try {
+			const port = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0];
 			const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
 				signal: AbortSignal.timeout(500)
 			});

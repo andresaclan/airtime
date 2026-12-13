@@ -23,6 +23,11 @@ const assert = createAssertions();
 export interface FramePage {
 	engine: 'webkit' | 'chromium';
 	batch?(operation: 'ready' | 'walk' | 'interaction' | 'next', fixture: Fixture): Promise<void>;
+	/**
+	 * Runs `expectFrame` inside the page, beside the decoder. The oracle is the same
+	 * code; only the per-sample driver round trip goes away. Input stays native.
+	 */
+	settle?(fixture: Fixture, index: number): Promise<FrameState>;
 	goto(path: string, expectedPath?: string): Promise<void>;
 	evaluate<R, A>(fn: (arg: A) => R, arg: A): Promise<R>;
 	click(selector: string): Promise<void>;
@@ -54,6 +59,8 @@ export async function waitFor<T>(
 	} while (Date.now() < deadline);
 	return assert.fail(`${label}: ${JSON.stringify(value)}`);
 }
+
+export type FrameState = Awaited<ReturnType<typeof readFrame>>;
 
 export function readFrame(page: FramePage) {
 	return page.evaluate(() => {
@@ -107,6 +114,7 @@ export function readFrame(page: FramePage) {
 }
 
 export async function expectFrame(page: FramePage, fixture: Fixture, index: number) {
+	if (page.settle) return page.settle(fixture, index);
 	let consecutive = 0;
 	const offset = page.engine === 'webkit' ? fixture.webkitOffset : 0;
 	const target = fixture.ids[index];
@@ -459,6 +467,27 @@ function createDOMFramePage(): FramePage {
 
 /** The identical oracle and scenarios, with polling beside the native decoder. */
 export function browserContractScript(): string {
+	return (contractScript ??= buildContractScript());
+}
+let contractScript: string | undefined;
+
+/** A browser expression that settles on `index` and resolves to `{ ok, value, error }`. */
+export function settleExpression(
+	page: Pick<FramePage, 'engine'>,
+	fixture: Fixture,
+	index: number
+): string {
+	const args = [JSON.stringify(fixture), index, JSON.stringify(page.engine)].join(', ');
+	return `new Promise((done) => (function () { ${browserContractScript()} }).call(null, 'expect', ${args}, done))`;
+}
+
+/** Unwraps a browser-side result, rethrowing its assertion. */
+export function settled(result: { ok: boolean; value?: unknown; error?: string } | null) {
+	if (result?.ok !== true) throw new Error(result?.error ?? 'Browser settle did not complete');
+	return result.value as FrameState;
+}
+
+function buildContractScript(): string {
 	const helpers = {
 		waitFor,
 		readFrame,
@@ -481,14 +510,20 @@ export function browserContractScript(): string {
 			.map(([name, fn]) => `const ${name} = ${fn.toString()};`)
 			.join('\n')}
 		const page = (${createDOMFramePage.toString()})();
-		const [operation, fixture, done] = arguments;
+		const [operation, fixture, ...rest] = arguments;
+		const done = rest.pop();
 		const run = async () => {
+			if (operation === 'expect') {
+				// The caller's engine picks the media-time convention (see mediaTime.ts).
+				page.engine = rest[1];
+				return expectFrame(page, fixture, rest[0]);
+			}
 			if (operation === 'ready') await waitUntilReady(page, fixture);
 			else if (operation === 'walk') await walkEveryFrame(page, fixture);
 			else if (operation === 'interaction') await interact(page, fixture);
 			else if (operation === 'next') { await page.press('.'); await expectFrame(page, fixture, 1); }
 			else throw new Error('Unknown browser contract operation: ' + operation);
 		};
-		run().then(() => done({ ok: true }), error => done({ ok: false, error: String(error.message || error) + '\\n' + String(error.stack || '') }));
+		run().then((value) => done({ ok: true, value }), error => done({ ok: false, error: String(error.message || error) + '\\n' + String(error.stack || '') }));
 	`;
 }
