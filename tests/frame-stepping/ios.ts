@@ -145,7 +145,10 @@ async function commitToReport() {
 	return { sha, slug, why: null };
 }
 
-/** CI's `verify` job checks for this status; re-run it where it already failed. */
+/**
+ * CI's `native iOS receipt` job checks for this status. Re-run it where it failed;
+ * GitHub re-runs `verify` with it. Older runs checked inside `verify` itself.
+ */
 async function rerunVerify(slug: string, sha: string) {
 	const runs = await $`gh run list --repo ${slug} --commit ${sha} --json databaseId --limit 20`
 		.nothrow()
@@ -154,9 +157,12 @@ async function rerunVerify(slug: string, sha: string) {
 	for (const { databaseId } of runs.json() as { databaseId: number }[]) {
 		const jobs = await $`gh run view ${databaseId} --repo ${slug} --json jobs`.nothrow().quiet();
 		if (jobs.exitCode !== 0) continue;
-		const verify = (
+		const failed = (
 			jobs.json() as { jobs: { databaseId: number; name: string; conclusion: string }[] }
-		).jobs.find((job) => job.name === 'verify' && job.conclusion === 'failure');
+		).jobs.filter((job) => job.conclusion === 'failure');
+		const verify =
+			failed.find((job) => job.name === 'native iOS receipt') ??
+			failed.find((job) => job.name === 'verify');
 		if (!verify) continue;
 		const rerun = await $`gh run rerun --repo ${slug} --job ${verify.databaseId}`.nothrow().quiet();
 		say(

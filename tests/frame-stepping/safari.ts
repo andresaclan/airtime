@@ -317,28 +317,43 @@ async function run(name: string, scenario: (page: FramePage) => Promise<void>) {
 	console.log(`PASS ${name}`);
 }
 
-try {
-	await run('player-no-preview-cache', async (page) => {
-		await load(page, '/', fixtures[3], false);
-		await walkEveryFrame(page, fixtures[3]);
-	});
-	for (const fixture of fixtures) {
-		await run(`player-${fixture.file}`, async (page) => {
+// `seconds`: roughly what each case took in CI's shipping Safari, to balance shards.
+type Case = { name: string; seconds: number; scenario: (page: FramePage) => Promise<void> };
+const cases: Case[] = [
+	{
+		name: 'player-no-preview-cache',
+		seconds: 12,
+		scenario: async (page) => {
+			await load(page, '/', fixtures[3], false);
+			await walkEveryFrame(page, fixtures[3]);
+		}
+	},
+	...fixtures.map((fixture) => ({
+		name: `player-${fixture.file}`,
+		seconds: 4 + fixture.ids.length / 4,
+		scenario: async (page: FramePage) => {
 			await load(page, '/', fixture);
 			await walkEveryFrame(page, fixture);
-		});
-	}
-	await run('player-interaction', async (page) => {
-		const fixture = fixtures[0];
-		await load(page, '/', fixture);
-		await interact(page, fixture);
-		await replace(page, fixtures[3]);
-		if (page.batch) await page.batch('next', fixtures[3]);
-		else {
-			await page.press('.');
-			await expectFrame(page, fixtures[3], 1);
 		}
-	});
+	})),
+	{ name: 'player-interaction', seconds: 10, scenario: interaction }
+];
+
+// FRAME_SAFARI_SHARD=1/2 runs one of two balanced halves, so CI can split the
+// suite across runners (SafariDriver allows one session at a time).
+const [shard, shards] = (process.env.FRAME_SAFARI_SHARD ?? '1/1').split('/').map(Number);
+if (!(shard >= 1 && shard <= shards)) throw new Error('FRAME_SAFARI_SHARD must look like 1/2');
+const loads = Array.from({ length: shards }, () => ({ seconds: 0, cases: [] as Case[] }));
+for (const item of [...cases].sort((a, b) => b.seconds - a.seconds)) {
+	const lightest = loads.reduce((a, b) => (b.seconds < a.seconds ? b : a));
+	lightest.seconds += item.seconds;
+	lightest.cases.push(item);
+}
+const mine = new Set(loads[shard - 1].cases);
+if (shards > 1) console.log(`Shard ${shard}/${shards}: ${[...mine].map((c) => c.name).join(', ')}`);
+
+try {
+	for (const item of cases) if (mine.has(item)) await run(item.name, item.scenario);
 } finally {
 	if (iosSession) {
 		const { driver, service } = iosSession;
@@ -352,5 +367,17 @@ try {
 			clearTimeout(alarm);
 			iosSession = undefined;
 		}
+	}
+}
+
+async function interaction(page: FramePage) {
+	const fixture = fixtures[0];
+	await load(page, '/', fixture);
+	await interact(page, fixture);
+	await replace(page, fixtures[3]);
+	if (page.batch) await page.batch('next', fixtures[3]);
+	else {
+		await page.press('.');
+		await expectFrame(page, fixtures[3], 1);
 	}
 }

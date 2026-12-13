@@ -114,7 +114,8 @@ test('stepping works without the WebCodecs preview cache', async ({ framePage })
 	await walkEveryFrame(framePage, fixtures[3]);
 });
 
-for (const fixture of fixtures) {
+// Longest walks first, so parallel workers finish together.
+for (const fixture of [...fixtures].sort((a, b) => b.ids.length - a.ids.length)) {
 	test(`visits every decoded frame forward and backward in ${fixture.file}`, async ({
 		framePage
 	}) => {

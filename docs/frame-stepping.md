@@ -38,17 +38,21 @@ whose frames are not evenly spaced. A time readout changing by 1/fps is not proo
 ## What runs for every PR
 
 The existing required check, `verify`, depends on static checks and the browser
-matrix. It fails if a dependency fails, is cancelled, or is skipped. The
-workflow has no changed-path filters or automatic retries. It also runs on main
-and for merge queues. A PR can be opened with failing tests; branch protection
+matrix. It fails if a dependency fails, is cancelled, or is skipped without a
+reason. The workflow has no automatic retries. A pull request skips the macOS
+browser matrix only when it changes no playback file (`PLAYBACK_PATHS`), nothing
+else the player page loads, and no build, dependency, frame-harness or CI file
+(`scripts/frames-needed.ts`): a docs, Mac-app or results-page change, for
+example. When the file list can't be read, the matrix runs. Main and merge queues
+always run it. A PR can be opened with failing tests; branch protection
 prevents it from being merged. No local hook can reliably prevent all PR creation.
 
-| Runner | Browser                            | Coverage                                         |
-| ------ | ---------------------------------- | ------------------------------------------------ |
-| macOS  | Google Chrome                      | Branded stable channel, including HEVC           |
-| macOS  | Playwright WebKit                  | WebKit with Apple's media frameworks             |
-| macOS  | Playwright WebKit, iPhone profile  | Mobile viewport, touch taps, and shared controls |
-| macOS  | Shipping Safari via `safaridriver` | Installed Safari and its media pipeline          |
+| Runner | Browser                            | Coverage                                          |
+| ------ | ---------------------------------- | ------------------------------------------------- |
+| macOS  | Google Chrome                      | Branded stable channel, including HEVC            |
+| macOS  | Playwright WebKit                  | WebKit with Apple's media frameworks              |
+| macOS  | Playwright WebKit, iPhone profile  | Mobile viewport, touch taps, and shared controls  |
+| macOS  | Shipping Safari via `safaridriver` | Installed Safari and its media pipeline; 2 shards |
 
 The iPhone profile is **emulation, not an iOS Simulator or physical iPhone**.
 
@@ -78,9 +82,10 @@ so no window takes focus. The video is muted before each batch: iOS only plays
 video without a real tap while muted, and the oracle reads pictures, not sound.
 
 With `--post-status`, a clean and pushed `HEAD` gets an `ios-frames` commit status
-(`success` or `failure`, with the iOS version and case count), and a `verify` job
-that already failed on that commit is re-run. CI's `verify` job runs
-`scripts/check-ios-frames.ts` on pull requests: it passes when no playback file
+(`success` or `failure`, with the iOS version and case count), and a `native iOS
+receipt` job that already failed on that commit is re-run (GitHub re-runs `verify`
+with it). That job runs `scripts/check-ios-frames.ts` on pull requests, beside the
+browser matrix, and `verify` requires it: it passes when no playback file
 changed (the pathspecs are listed there; unit tests are excluded), or when a commit
 in the pull request has a passing `ios-frames` status and no playback file changed
 after it. A merge from `main` that doesn't touch playback keeps the receipt.
@@ -94,8 +99,11 @@ Simulator testing still does not exercise a phone's hardware decoder. A physical
 iOS gate requires a dedicated device or an external device service; do not report
 mobile WebKit results as a physical iPhone pass.
 
-Playwright cases use fresh browser processes; macOS Safari uses fresh WebDriver
-sessions. Native iOS retains one owned session because repeated session creation
+Playwright cases use fresh browser processes, so they run in parallel
+(`FRAME_WORKERS`: 4 locally, 1 on CI's 3-core runners, where parallel load made
+WebKit settle on the wrong picture after a step). macOS Safari uses fresh
+WebDriver sessions, one at a time, so CI splits its cases across two runners
+(`FRAME_SAFARI_SHARD=1/2`). Native iOS retains one owned session because repeated session creation
 can race Safari's RWI application handoff. Each iOS case navigates through a blank
 document to tear down its old player/decoder before loading the app again.
 Replacing a file within one running app is also exercised explicitly.

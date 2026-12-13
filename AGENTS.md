@@ -10,7 +10,8 @@ These rules apply to every agent working in this repo, whatever the provider.
 - Before a PR, also run the decoded-frame regression suite in `docs/frame-stepping.md`.
   On this Mac use `FRAME_BACKGROUND_CHROME=1 bun run test:frames --project=chrome`
   and `bun run test:frames --project=webkit --project=webkit-iphone` after building.
-  CI's required `verify` includes the full browser matrix, including shipping Safari.
+  CI's required `verify` includes the full browser matrix, including shipping Safari,
+  unless a PR changes no file in `scripts/frames-needed.ts`'s list.
   Do not call the iPhone WebKit profile an iOS Simulator or physical-device pass.
 - If your PR changes playback (the pathspecs in `scripts/check-ios-frames.ts`: the
   video library, player components, keybinds, the player page and the frame tests),

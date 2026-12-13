@@ -11,19 +11,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # One job per script, so the slowest one sets the time instead of their sum.
   static:
+    name: static (${{ matrix.task }})
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [check, test, lint, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: bun run check
-      - run: bun run test
-      - run: bun run lint
-      - run: bun run build
+      - run: bun run ${{ matrix.task }}
+
+  # Pull requests that touch no playback, player-page, build or CI file skip the
+  # macOS frame matrix (scripts/frames-needed.ts). Main and merge queues always run it.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frames: ${{ steps.decide.outputs.frames }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - id: decide
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/frames-needed.ts
 
   frames:
-    name: frames (${{ matrix.os }}, ${{ matrix.browser }})
+    name: frames (${{ matrix.os }}, ${{ matrix.browser }}${{ matrix.shard && format(' {0}/2', matrix.shard) || '' }})
+    needs: changes
+    if: needs.changes.outputs.frames == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +56,9 @@ jobs:
           # AVFoundation/H.264 on macOS; Linux WebKit is not Safari's media stack.
           - { os: macos-15, browser: webkit }
           - { os: macos-15, browser: webkit-iphone }
-          - { os: macos-15, browser: safari }
+          # SafariDriver allows one session at a time, so its cases split across runners.
+          - { os: macos-15, browser: safari, shard: 1 }
+          - { os: macos-15, browser: safari, shard: 2 }
           # Native iOS Safari runs nightly on a Mac instead (scripts/nightly-ios.sh):
           # on hosted runners SafariDriver often couldn't reach the simulator at all.
     runs-on: ${{ matrix.os }}
@@ -47,14 +70,18 @@ jobs:
         with:
           node-version: 22
       - run: bun install --frozen-lockfile
-      - run: bun run build
-      - name: Install browser
-        if: matrix.browser != 'safari'
+      # Install the browser while the app builds. Chrome is reinstalled although the
+      # image has one: `open -a` timed out on the image's copy every time.
+      - name: Build, and install the browser
         shell: bash
         run: |
-          browser='${{ matrix.browser }}'
-          if [[ "$browser" == webkit-* ]]; then browser=webkit; fi
-          bunx playwright install --with-deps "$browser" ffmpeg
+          bun run build &
+          build=$!
+          case '${{ matrix.browser }}' in
+            chrome) bunx playwright install chrome ;;
+            webkit*) bunx playwright install webkit ffmpeg ;;
+          esac
+          wait "$build"
       - name: Check decoded frame stepping
         if: matrix.browser != 'safari'
         env:
@@ -66,6 +93,7 @@ jobs:
         if: matrix.browser == 'safari'
         env:
           FRAME_SAFARI_PLATFORM: mac
+          FRAME_SAFARI_SHARD: ${{ matrix.shard }}/2
         shell: bash
         run: |
           sudo safaridriver --enable
@@ -79,7 +107,7 @@ jobs:
           done
           bun run test:frames:safari
       - name: Collect Safari startup diagnostics
-        if: always() && matrix.browser == 'safari'
+        if: failure() && matrix.browser == 'safari'
         shell: bash
         run: |
           mkdir -p test-results/safari-driver
@@ -90,39 +118,57 @@ jobs:
             cp /tmp/airtime-safari-server.log test-results/safari-driver/
           fi
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
-          name: frames-${{ matrix.os }}-${{ matrix.browser }}
+          name: frames-${{ matrix.os }}-${{ matrix.browser }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           path: |
             playwright-report/
             test-results/
           retention-days: 14
 
-  # Branch protection already requires `verify`. Keep that stable name, and fail
-  # closed when any dependency failed, was cancelled, or was skipped.
-  verify:
-    if: always()
-    needs: [static, frames]
+  # Native iOS runs on the Mac of whoever changes playback (see AGENTS.md); this
+  # fails a pull request that changes playback without a passing ios-frames status.
+  # `bun run test:frames:ios --post-status` re-runs this job, and with it `verify`.
+  ios-receipt:
+    name: native iOS receipt
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Require every check
-        env:
-          STATIC_RESULT: ${{ needs.static.result }}
-          FRAMES_RESULT: ${{ needs.frames.result }}
-        run: test "$STATIC_RESULT" = success && test "$FRAMES_RESULT" = success
-      # Native iOS runs on the Mac of whoever changes playback (see AGENTS.md); this
-      # fails a pull request that changes playback without a passing ios-frames status.
       - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
-        if: github.event_name == 'pull_request'
       - name: Require a native iOS run for playback changes
-        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/check-ios-frames.ts
+
+  # Branch protection already requires `verify`. Keep that stable name, and fail
+  # closed when any dependency failed, was cancelled, or was skipped. The only
+  # skips allowed are by design: the frame matrix when `changes` says so, and the
+  # iOS receipt outside pull requests.
+  verify:
+    if: always()
+    needs: [changes, static, frames, ios-receipt]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every check
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FRAMES_NEEDED: ${{ needs.changes.outputs.frames }}
+          STATIC_RESULT: ${{ needs.static.result }}
+          FRAMES_RESULT: ${{ needs.frames.result }}
+          IOS_RESULT: ${{ needs.ios-receipt.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          test "$STATIC_RESULT" = success
+          if [ "$FRAMES_NEEDED" = false ]; then
+            test "$FRAMES_RESULT" = skipped
+          else
+            test "$FRAMES_RESULT" = success
+          fi
+          if [ "$EVENT" = pull_request ]; then test "$IOS_RESULT" = success; fi
