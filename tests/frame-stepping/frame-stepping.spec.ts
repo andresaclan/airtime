@@ -8,8 +8,6 @@ import {
 	replace,
 	expectFrame,
 	waitFor,
-	settleExpression,
-	settled,
 	type FramePage
 } from './contract';
 
@@ -58,9 +56,8 @@ const test = base.extend<{ framePage: FramePage }>({
 			page.on('dialog', (dialog) => void dialog.accept());
 			const errors: string[] = [];
 			page.on('pageerror', (error) => errors.push(error.message));
-			const engine = info.project.name.startsWith('webkit') ? 'webkit' : 'chromium';
 			await use({
-				engine,
+				engine: info.project.name.startsWith('webkit') ? 'webkit' : 'chromium',
 				goto: async (path, expectedPath = path) => {
 					await page.goto(new URL(path, info.project.use.baseURL).href, {
 						waitUntil: 'domcontentloaded'
@@ -71,14 +68,9 @@ const test = base.extend<{ framePage: FramePage }>({
 				},
 				evaluate: <R, A>(fn: (arg: A) => R, arg: A) =>
 					page.evaluate(fn as (arg: unknown) => R, arg),
-				settle: async (fixture, index) =>
-					settled(await page.evaluate(settleExpression({ engine }, fixture, index))),
-				// Still a native pointer event at the control's centre, without the
-				// actionability wait (two stable animation frames, ~30 ms a step). A click
-				// that misses doesn't step, so the frame check fails rather than passes.
 				click: async (selector) => {
-					if (info.project.use.hasTouch) await page.locator(selector).tap({ force: true });
-					else await page.locator(selector).click({ force: true });
+					if (info.project.use.hasTouch) await page.locator(selector).tap();
+					else await page.locator(selector).click();
 				},
 				focus: (selector) => page.locator(selector).focus(),
 				press: (key) => page.keyboard.press(key),

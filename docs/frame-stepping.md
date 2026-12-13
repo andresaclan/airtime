@@ -101,11 +101,9 @@ mobile WebKit results as a physical iPhone pass.
 
 Playwright cases use fresh browser processes, so they run in parallel
 (`FRAME_WORKERS`: 4 locally, 1 on CI's 3-core runners, where parallel load made
-WebKit settle on the wrong picture after a step). Playwright sends input natively, then runs `expectFrame` inside the
-page (`settle` in `contract.ts`): the same oracle as the iOS batch, without a
-round trip for every sample. macOS Safari uses fresh WebDriver sessions, one at a
-time, so CI splits its cases across two runners (`FRAME_SAFARI_SHARD=1/2`); an
-in-page settle made it slower there, so it still polls over WebDriver. Native iOS retains one owned session because repeated session creation
+WebKit settle on the wrong picture after a step). macOS Safari uses fresh
+WebDriver sessions, one at a time, so CI splits its cases across two runners
+(`FRAME_SAFARI_SHARD=1/2`). Native iOS retains one owned session because repeated session creation
 can race Safari's RWI application handoff. Each iOS case navigates through a blank
 document to tear down its old player/decoder before loading the app again.
 Replacing a file within one running app is also exercised explicitly.
