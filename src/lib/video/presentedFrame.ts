@@ -54,7 +54,8 @@ export async function settledDisplayedFrame(
 	timing: FrameTiming
 ): Promise<number> {
 	const start = performance.now();
-	while (performance.now() - start < MAX_SETTLE_MS) {
+	// The cap never cuts a repaint short: until then the picture is known to be wrong.
+	while (repainting.has(video) || performance.now() - start < MAX_SETTLE_MS) {
 		const quietFor = performance.now() - (presentedAt.get(video) ?? -Infinity);
 		if (quietFor >= QUIET_MS && !repainting.has(video)) break;
 		await new Promise((resolve) =>

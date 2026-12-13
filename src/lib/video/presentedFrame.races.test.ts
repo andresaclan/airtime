@@ -296,6 +296,23 @@ describe('the frame on screen', () => {
 		expect(await frame).toBe(4);
 	});
 
+	test('marking outlasts its settle limit while a slow correction awaits repainting', async () => {
+		vi.useFakeTimers();
+		const { video } = tracked();
+		video.paused = false;
+		video.dispatchEvent(new Event('play'));
+		video.present(4 / 30);
+		video.advanceTo(5 / 30 + 0.001);
+		video.pause();
+		const frame = settledDisplayedFrame(video.element, timing);
+		await vi.advanceTimersByTimeAsync(20);
+		video.present(5 / 30);
+		await vi.advanceTimersByTimeAsync(140);
+		video.land(); // The repaint is now due after the 300 ms settle limit.
+		await vi.advanceTimersByTimeAsync(300);
+		expect(await frame).toBe(4);
+	});
+
 	test('the right picture arriving in time cancels the repaint', () => {
 		const video = paintedOver();
 		video.present(4 / 30);
