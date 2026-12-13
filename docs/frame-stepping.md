@@ -25,6 +25,8 @@ whose frames are not evenly spaced. A time readout changing by 1/fps is not proo
   keep the same canonical meaning in both browsers.
 - `presentedFrame.ts` owns the presented picture. `seeked` is not a presentation
   acknowledgement. A callback from an older seek must not rewind a newer target.
+  WebKit can paint a later frame over the seek that corrects the playhead after a
+  pause. That frame is painted again through `seek.ts`, and marking waits for it.
 - `keyboardKey` normalizes standard and legacy Safari arrow input. Focused timeline
   Shift-arrows bubble to the single-frame handler without also scrubbing.
 - Buttons and keyboard shortcuts share `VideoControls`; the player at `/` must pass

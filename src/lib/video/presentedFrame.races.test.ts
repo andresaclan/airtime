@@ -246,6 +246,94 @@ describe('the frame on screen', () => {
 		expect(video.assigned).toHaveLength(2);
 	});
 
+	// Playwright WebKit on macOS: pausing just past a frame boundary, the picture
+	// moves on after the playhead was corrected back, and stays there.
+	test.each(['before', 'after'])(
+		'a later picture %s the pause correction lands is painted over again',
+		(order) => {
+			vi.useFakeTimers();
+			const { video } = tracked();
+			const middle = (frame: number) => frameSeekTime(frame, timing);
+			video.paused = false;
+			video.dispatchEvent(new Event('play'));
+			video.present(4 / 30);
+			video.advanceTo(5 / 30 + 0.001);
+			video.pause();
+			expect(video.currentTime).toBe(middle(4));
+			if (order === 'before') video.present(5 / 30);
+			video.land();
+			if (order === 'after') video.present(5 / 30);
+			vi.advanceTimersByTime(150);
+			expect(video.currentTime).toBe(middle(3));
+			video.land();
+			video.present(3 / 30);
+			expect(video.currentTime).toBe(middle(4));
+			video.land();
+			video.present(4 / 30);
+			expect(seekPending(video.element)).toBe(false);
+			expect(displayedFrame(video.element, timing)).toBe(4);
+		}
+	);
+
+	/** Pauses just into frame 5 with frame 4 reported, then lands the correction back to 4. */
+	function paintedOver() {
+		vi.useFakeTimers();
+		const { video } = tracked();
+		video.paused = false;
+		video.dispatchEvent(new Event('play'));
+		video.present(4 / 30);
+		video.advanceTo(5 / 30 + 0.001);
+		video.pause();
+		video.land();
+		video.present(5 / 30);
+		return video;
+	}
+
+	test('marking during a pending repaint gets the frame being painted again', async () => {
+		const video = paintedOver();
+		const frame = settledDisplayedFrame(video.element, timing);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(await frame).toBe(4);
+	});
+
+	test('marking outlasts its settle limit while a slow correction awaits repainting', async () => {
+		vi.useFakeTimers();
+		const { video } = tracked();
+		video.paused = false;
+		video.dispatchEvent(new Event('play'));
+		video.present(4 / 30);
+		video.advanceTo(5 / 30 + 0.001);
+		video.pause();
+		const frame = settledDisplayedFrame(video.element, timing);
+		await vi.advanceTimersByTimeAsync(20);
+		video.present(5 / 30);
+		await vi.advanceTimersByTimeAsync(140);
+		video.land(); // The repaint is now due after the 300 ms settle limit.
+		await vi.advanceTimersByTimeAsync(300);
+		expect(await frame).toBe(4);
+	});
+
+	test('the right picture arriving in time cancels the repaint', () => {
+		const video = paintedOver();
+		video.present(4 / 30);
+		vi.advanceTimersByTime(500);
+		expect(video.assigned).toEqual([frameSeekTime(4, timing)]);
+		expect(displayedFrame(video.element, timing)).toBe(4);
+	});
+
+	test('a step or playback before the repaint cancels it', () => {
+		const stepped = paintedOver();
+		seek(stepped.element, frameSeekTime(6, timing), timing);
+		stepped.land();
+		stepped.present(6 / 30);
+		const played = paintedOver();
+		played.paused = false;
+		played.dispatchEvent(new Event('play'));
+		vi.advanceTimersByTime(500);
+		expect(stepped.currentTime).toBe(frameSeekTime(6, timing));
+		expect(played.assigned).toEqual([frameSeekTime(4, timing)]);
+	});
+
 	test('marking waits for the extra frame after pausing playback', async () => {
 		vi.useFakeTimers();
 		const { video } = tracked();
