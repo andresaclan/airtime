@@ -1,5 +1,5 @@
 import { frameAt, frameOfPresentedTime, frameSeekTime, type FrameTiming } from './frames';
-import { SEEK_EVENT, seekPending, targetTime } from './seek';
+import { isProbing, SEEK_EVENT, seek, seekPending, setProbing, targetTime } from './seek';
 import { clearPresentedTime, lastPresentedTime, setPresentedTime } from './presentationState';
 import { mediaTime as canonicalTime, nativeTime, observeMediaTimeline } from './mediaTime';
 
@@ -23,6 +23,8 @@ const presentedAt = new WeakMap<HTMLVideoElement, number>();
 /** How long without a new frame before the picture counts as settled. */
 const QUIET_MS = 60;
 const MAX_SETTLE_MS = 300;
+/** How long a corrected frame has to replace a different one presented over it. */
+const REPAINT_MS = 150;
 
 function supportsFrameCallbacks(video: HTMLVideoElement): video is FrameCallbackVideo {
 	return 'requestVideoFrameCallback' in video;
@@ -81,6 +83,8 @@ export function trackPresentedFrames(
 	// new request can change which frame the user asked to see.
 	let requestedTime: number | null = null;
 	const onRequest = () => {
+		endCorrection();
+		corrected = false;
 		requestedTime = video.paused ? targetTime(video) : null;
 		setPresentedTime(video, null);
 	};
@@ -96,6 +100,30 @@ export function trackPresentedFrames(
 		const frame = frameOfPresentedTime(mediaTime, timing);
 		return frame === frameAt(previousSeekTime, timing) && frame !== frameAt(seekTime, timing);
 	};
+	// WebKit can also present the later frame after a pause over our correcting seek,
+	// before or after it lands, and leave it there. When a different frame was the
+	// last one presented, `seek` paints ours again.
+	let correction: { time: number; timing: FrameTiming; picture: number | null } | null = null;
+	let repaintTimer: ReturnType<typeof setTimeout> | undefined;
+	const endCorrection = () => {
+		correction = null;
+		clearTimeout(repaintTimer);
+	};
+	const repaintLater = () => {
+		clearTimeout(repaintTimer);
+		if (correction?.picture != null) repaintTimer = setTimeout(repaint, REPAINT_MS);
+	};
+	const repaint = () => {
+		// Still landing: `seeked` starts the wait again.
+		if (correction?.picture == null || !video.paused || video.seeking || seekPending(video)) return;
+		const { time, timing, picture } = correction;
+		endCorrection();
+		setPresentedTime(video, picture);
+		const probe = isProbing(video);
+		seek(video, time, timing);
+		if (probe) setProbing(video, true);
+		corrected = true;
+	};
 	const reconcile = () => {
 		const timing = getTiming();
 		const mediaTime = lastPresentedTime(video);
@@ -105,17 +133,18 @@ export function trackPresentedFrames(
 		const frame = frameOfPresentedTime(mediaTime, timing);
 		if (frameAt(canonicalTime(video), timing) !== frame) {
 			correcting = true;
-			video.currentTime = nativeTime(
-				video,
-				frameSeekTime(frame, timing, canonicalTime(video, video.duration))
-			);
+			const target = frameSeekTime(frame, timing, canonicalTime(video, video.duration));
+			correction = { time: target, timing, picture: null };
+			video.currentTime = nativeTime(video, target);
 		}
 	};
 	const onSeeking = () => {
 		previousSeekTime = seekTime;
 		seekTime = canonicalTime(video);
 		setPresentedTime(video, null);
-		corrected = correcting;
+		// Our own repainting seeks (pending until they land) don't earn another correction.
+		if (!seekPending(video)) corrected = correcting;
+		if (!correcting) endCorrection();
 		correcting = false;
 	};
 	const onPlay = () => {
@@ -123,6 +152,7 @@ export function trackPresentedFrames(
 		// picture from before playback must never rewind that pause.
 		setPresentedTime(video, null);
 		presentedAt.delete(video);
+		endCorrection();
 		corrected = false;
 		requestedTime = null;
 		seekTime = previousSeekTime = null;
@@ -133,6 +163,11 @@ export function trackPresentedFrames(
 		if (timing) observeMediaTimeline(video, metadata.mediaTime, timing);
 		const time = canonicalTime(video, metadata.mediaTime);
 		if (isLate(time)) return;
+		if (correction && timing) {
+			const shown = frameOfPresentedTime(time, timing);
+			correction.picture = shown === frameAt(correction.time, correction.timing) ? null : time;
+			repaintLater();
+		}
 		presentedAt.set(video, performance.now());
 		if (requestedTime !== null && timing) {
 			if (time < (timing.frameTimes?.[0] ?? 0) - 1e-5) return;
@@ -143,6 +178,7 @@ export function trackPresentedFrames(
 		reconcile();
 	};
 	const forget = () => {
+		endCorrection();
 		seekTime = previousSeekTime = null;
 		requestedTime = null;
 		setPresentedTime(video, null);
@@ -154,6 +190,7 @@ export function trackPresentedFrames(
 	video.addEventListener('emptied', forget);
 	video.addEventListener('play', onPlay);
 	video.addEventListener('pause', reconcile);
+	video.addEventListener('seeked', repaintLater);
 	return () => {
 		video.cancelVideoFrameCallback(handle);
 		video.removeEventListener('seeking', onSeeking);
@@ -161,6 +198,8 @@ export function trackPresentedFrames(
 		video.removeEventListener('emptied', forget);
 		video.removeEventListener('play', onPlay);
 		video.removeEventListener('pause', reconcile);
+		video.removeEventListener('seeked', repaintLater);
+		endCorrection();
 		clearPresentedTime(video);
 		presentedAt.delete(video);
 	};

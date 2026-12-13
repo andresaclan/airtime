@@ -246,6 +246,35 @@ describe('the frame on screen', () => {
 		expect(video.assigned).toHaveLength(2);
 	});
 
+	// Playwright WebKit on macOS: pausing just past a frame boundary, the picture
+	// moves on after the playhead was corrected back, and stays there.
+	test.each(['before', 'after'])(
+		'a later picture %s the pause correction lands is painted over again',
+		(order) => {
+			vi.useFakeTimers();
+			const { video } = tracked();
+			const middle = (frame: number) => frameSeekTime(frame, timing);
+			video.paused = false;
+			video.dispatchEvent(new Event('play'));
+			video.present(4 / 30);
+			video.advanceTo(5 / 30 + 0.001);
+			video.pause();
+			expect(video.currentTime).toBe(middle(4));
+			if (order === 'before') video.present(5 / 30);
+			video.land();
+			if (order === 'after') video.present(5 / 30);
+			vi.advanceTimersByTime(150);
+			expect(video.currentTime).toBe(middle(3));
+			video.land();
+			video.present(3 / 30);
+			expect(video.currentTime).toBe(middle(4));
+			video.land();
+			video.present(4 / 30);
+			expect(seekPending(video.element)).toBe(false);
+			expect(displayedFrame(video.element, timing)).toBe(4);
+		}
+	);
+
 	test('marking waits for the extra frame after pausing playback', async () => {
 		vi.useFakeTimers();
 		const { video } = tracked();
