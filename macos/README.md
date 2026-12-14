@@ -15,6 +15,15 @@ macos/scripts/bundle.sh --install  # and copies it to /Applications
 open macos/build/Airtime.app
 ```
 
+To keep the copy in `/Applications` (and so in Spotlight) up to date with `main`:
+
+```sh
+macos/scripts/autobuild.sh install     # once
+macos/scripts/autobuild.sh uninstall
+```
+
+A launchd job checks `origin/main` every 5 minutes, in its own clone under `~/.local/share/airtime-autobuild`. When a merge changes `macos/`, it builds and installs the app and posts a notification. While Airtime is open, it waits to install. The log is `~/.local/share/airtime-autobuild/autobuild.log`.
+
 The app needs macOS 26 or later and Xcode 26 or later. `swift run Airtime [video]` also works for quick checks.
 
 ## Marking and review
