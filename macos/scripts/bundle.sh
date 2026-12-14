@@ -43,7 +43,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 # Ad-hoc signature so Gatekeeper and the hardened runtime treat it as one app.
-codesign --force --sign - "$app" >/dev/null
+# CODESIGN_IDENTITY overrides it with a certificate from the keychain.
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app" >/dev/null
 echo "Built $(pwd)/$app"
 if [[ "${1:-}" == "--install" ]]; then
 	rm -rf /Applications/Airtime.app
