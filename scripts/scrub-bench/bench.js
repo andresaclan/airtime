@@ -147,7 +147,7 @@
 		// Marking waits on the frame rate; so does scrubbing frame by frame.
 		await until(() => /\d+ fps/.test(document.body.innerText), 20000, 'frame rate');
 		await until(() => video.paused, 10000, 'probe end');
-		if (warm) {
+		if (warm && cache.startedAt) {
 			await until(() => cache.doneAt || cache.unsupported, 120000, 'cache build');
 		} else await wait(300);
 		const track = document.querySelector('.timeline-track');

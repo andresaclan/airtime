@@ -1,7 +1,7 @@
 /**
  * Where each video frame's compressed data sits in an MP4/M4V/MOV, and what WebCodecs
  * needs to decode it. Only the `moov` box is read; samples are fetched from the file
- * as they're needed. Scrub previews (scrubCache.ts) decode the clip with this.
+ * on demand by the hardware frame decoder (frameDecoder.ts).
  */
 import {
 	buildCompositionTimes,

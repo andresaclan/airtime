@@ -158,7 +158,10 @@ export async function load(page: FramePage, route: string, fixture: Fixture, pre
 		'The app must hydrate before uploading a file'
 	);
 	if (!preview)
-		await page.evaluate(() => Reflect.deleteProperty(window, 'VideoEncoder'), undefined);
+		await page.evaluate(() => {
+			Reflect.deleteProperty(window, 'VideoEncoder');
+			Reflect.deleteProperty(window, 'VideoDecoder');
+		}, undefined);
 	await page.evaluate(() => {
 		const log: unknown[] = [];
 		(window as typeof window & { __frameLog: unknown[] }).__frameLog = log;

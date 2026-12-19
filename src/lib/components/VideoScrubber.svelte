@@ -19,7 +19,7 @@
 	import { keyboardKey } from '$lib/keybinds';
 	import type { ScrubCue } from './HoldCue.svelte';
 	import { frameOf, type Interval, type Mark, type MarkType } from '$lib/video/marks';
-	import { isWatching, seek, targetTime } from '$lib/video/seek';
+	import { commitScrub, isWatching, seek, targetTime } from '$lib/video/seek';
 	import { formatFrameClock } from '$lib/video/timecode';
 
 	interface Props {
@@ -79,6 +79,10 @@
 	let trackRef: HTMLDivElement | null = $state(null);
 	let containerRef: HTMLDivElement | null = $state(null);
 	let isDragging = $state(false);
+	/** Cached track rect while dragging, so pointermove never forces a layout reflow. */
+	let dragTrackRect: DOMRect | null = null;
+	/** Last frame sought during a mouse drag, to skip redundant seeks within one frame. */
+	let lastDragFrame: number | null = null;
 	/** Where a press that landed on a mark started; null once it moves off into a drag. */
 	let markPressX: number | null = null;
 
@@ -197,7 +201,7 @@
 
 	function moveTouch(event: PointerEvent) {
 		if (!touch || !videoElement || !trackRef) return;
-		const rect = trackRef.getBoundingClientRect();
+		const rect = dragTrackRect ?? trackRef.getBoundingClientRect();
 		const wasPrecise = precise;
 		if (!precise) {
 			touch.anchorY = Math.max(touch.anchorY, event.clientY);
@@ -232,7 +236,7 @@
 			clearTimeout(justSetTimer);
 			justSet = null;
 		}
-		seek(videoElement, frameSeek(frame), timing);
+		seek(videoElement, frameSeek(frame), timing, { scrubbing: true });
 		if (touch.pin) draggedPin = { ...draggedPin!, time: frameStartTime(frame, timing) };
 		restartHold();
 	}
@@ -338,11 +342,11 @@
 		return frameSeekTime(clampFrame(frame, duration, timing), timing, duration);
 	}
 
-	function getTimeFromPosition(clientX: number): number {
-		if (!trackRef || duration <= 0) return 0;
-		const rect = trackRef.getBoundingClientRect();
-		const percent = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-		return frameSeek(frameAt(percent * duration, timing));
+	function getFrameFromPosition(clientX: number, rect?: DOMRect | null): number {
+		const box = rect ?? trackRef?.getBoundingClientRect();
+		if (!box || box.width <= 0 || duration <= 0) return 0;
+		const percent = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
+		return clampFrame(frameAt(percent * duration, timing), duration, timing);
 	}
 
 	/** The mark nearest the pointer, if the press is on the track or the flags above it. */
@@ -376,6 +380,8 @@
 		activePointer = event.pointerId;
 
 		isDragging = true;
+		dragTrackRect = trackRef.getBoundingClientRect();
+		lastDragFrame = null;
 		keepPaused = false;
 		wasPlayingBeforeScrub = isWatching(videoElement);
 
@@ -392,10 +398,11 @@
 		// On a mark: its exact frame, until the press moves off into a drag.
 		const mark = markNear(event.clientX, event.clientY, event.pointerType);
 		markPressX = mark ? event.clientX : null;
-		const newTime = mark
-			? frameSeek(frameOf(mark.time, timing))
-			: getTimeFromPosition(event.clientX);
-		seek(videoElement, newTime, timing);
+		const frame = mark
+			? frameOf(mark.time, timing)
+			: getFrameFromPosition(event.clientX, dragTrackRect);
+		lastDragFrame = frame;
+		seek(videoElement, frameSeek(frame), timing, { scrubbing: true });
 	}
 
 	function handlePointerMove(event: PointerEvent) {
@@ -409,8 +416,10 @@
 			markPressX = null;
 		}
 
-		const newTime = getTimeFromPosition(event.clientX);
-		seek(videoElement, newTime, timing);
+		const frame = getFrameFromPosition(event.clientX, dragTrackRect);
+		if (frame === lastDragFrame) return;
+		lastDragFrame = frame;
+		seek(videoElement, frameSeek(frame), timing, { scrubbing: true });
 	}
 
 	function handlePointerUp(event: PointerEvent) {
@@ -421,8 +430,11 @@
 		}
 		activePointer = null;
 		isDragging = false;
+		dragTrackRect = null;
+		lastDragFrame = null;
 		markPressX = null;
 		if (touch) endTouch(event);
+		if (videoElement) commitScrub(videoElement);
 
 		// A touch that set or moved a point leaves the playhead on it.
 		if (wasPlayingBeforeScrub && !keepPaused && videoElement) {
