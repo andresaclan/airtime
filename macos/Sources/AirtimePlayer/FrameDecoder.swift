@@ -74,6 +74,7 @@ private final class DecodeQueueState: @unchecked Sendable {
 	var fileSize: UInt64
 	var streamGop = -1
 	var streamNextSample = -1
+	var streamRandomAccessGop = -1
 	var windowStart: UInt64 = 0
 	var windowBytes = Data()
 	var failures = 0
@@ -91,6 +92,7 @@ private final class DecodeQueueState: @unchecked Sendable {
 		}
 		streamGop = -1
 		streamNextSample = -1
+		streamRandomAccessGop = -1
 	}
 
 	func clearWindow() {
@@ -580,7 +582,6 @@ public final class FrameDecoder: @unchecked Sendable {
 			queueState.streamNextSample >= startGop.start &&
 			queueState.streamNextSample <= targetSample
 
-		var randomAccessGop = -1
 		let startSample: Int
 		if canContinue {
 			startSample = queueState.streamNextSample
@@ -595,9 +596,7 @@ public final class FrameDecoder: @unchecked Sendable {
 			startSample = startGop.start
 			queueState.streamGop = startGopId
 			queueState.streamNextSample = startSample
-			if !consecutiveForward {
-				randomAccessGop = startGopId
-			}
+			queueState.streamRandomAccessGop = consecutiveForward ? -1 : startGopId
 		}
 
 		guard let vtSession = ensureSessionOnQueue() else { return }
@@ -625,9 +624,15 @@ public final class FrameDecoder: @unchecked Sendable {
 			guard isCurrentGeneration(gen) else { break }
 			let sample = index.samples[i]
 
+			if sample.size <= 0 {
+				i += 1
+				queueState.streamNextSample = i
+				continue
+			}
+
 			// Skip undecodable open-GOP leading (RASL) frames in the GOP we random-accessed.
-			if randomAccessGop >= 0, !sample.key, sample.frame >= 0 {
-				let raGop = index.gops[randomAccessGop]
+			if queueState.streamRandomAccessGop >= 0, !sample.key, sample.frame >= 0 {
+				let raGop = index.gops[queueState.streamRandomAccessGop]
 				if i >= raGop.start, i < raGop.end, raGop.keyFrame >= 0, sample.frame < raGop.keyFrame {
 					i += 1
 					queueState.streamNextSample = i
@@ -668,7 +673,7 @@ public final class FrameDecoder: @unchecked Sendable {
 
 			let sampleFrame = sample.frame
 			let sampleGop = sampleFrame >= 0 ? index.frameToGop[sampleFrame] : targetGopId
-			let anchor = isLookahead ? (dir < 0 ? gop.maxFrame : gop.minFrame) : frame
+			let anchor = (isLookahead && fast) ? (dir < 0 ? gop.maxFrame : gop.minFrame) : frame
 			let keep = sampleFrame >= 0 && VideoTrackIndex.shouldKeepDecoded(
 				frame: sampleFrame,
 				target: anchor,
@@ -708,7 +713,7 @@ public final class FrameDecoder: @unchecked Sendable {
 					return
 				}
 				// Don't refill the ring after cancelPending()/releaseFrames().
-				if self.currentTarget == nil && !isLookahead {
+				if self.currentTarget == nil && (!isLookahead || self.generation != gen) {
 					self.lock.unlock()
 					return
 				}
@@ -738,7 +743,12 @@ public final class FrameDecoder: @unchecked Sendable {
 				decodeFailed.set()
 				break
 			}
-			if i == gop.start { queueState.streamGop = targetGopId }
+			if i == gop.start {
+				queueState.streamGop = targetGopId
+				if queueState.streamRandomAccessGop != targetGopId {
+					queueState.streamRandomAccessGop = -1
+				}
+			}
 			i += 1
 			queueState.streamNextSample = i
 		}

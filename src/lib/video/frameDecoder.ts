@@ -402,6 +402,12 @@ export class FrameDecoder {
 	/** Current stateful decode-stream position inside the open VideoDecoder. */
 	private streamGop = -1;
 	private streamNextSample = -1;
+	/**
+	 * GOP that was random-accessed without its preceding GOP in the DPB: any HEVC
+	 * open-GOP RASL leading samples inside it (`frame < keyFrame`) must be skipped
+	 * across preempted/continued jobs until the decoder moves past it or resets.
+	 */
+	private streamRandomAccessGop = -1;
 	/** Presented frames fed into VideoDecoder that have not yet been emitted (B-frame reorder buffer). */
 	private inDecoder = new Set<number>();
 
@@ -417,6 +423,7 @@ export class FrameDecoder {
 	private generation = 0;
 	private activeJobGen = -1;
 	private jobActive = false;
+	private jobFrame = -1;
 	private jobStartGop = -1;
 	private jobGop = -1;
 	private jobIsLookahead = false;
@@ -519,6 +526,7 @@ export class FrameDecoder {
 		}
 		this.streamGop = -1;
 		this.streamNextSample = -1;
+		this.streamRandomAccessGop = -1;
 		this.inDecoder.clear();
 		const decoder = new VideoDecoder({
 			output: (image) => this.handleOutput(image),
@@ -561,6 +569,7 @@ export class FrameDecoder {
 		}
 		this.streamGop = -1;
 		this.streamNextSample = -1;
+		this.streamRandomAccessGop = -1;
 		this.inDecoder.clear();
 	}
 
@@ -606,12 +615,12 @@ export class FrameDecoder {
 		this.inDecoder.delete(frame);
 
 		// Never refill the ring with late decoder outputs after cancel() / releaseFrames()
-		// (e.g. once playback starts or the tab is backgrounded).
-		if (this.target === null && (!this.jobActive || !this.jobIsLookahead)) {
-			image.close();
-			return;
-		}
-		if (this.jobActive && this.activeJobGen !== this.generation) {
+		// (e.g. once playback starts or the tab is backgrounded), while still keeping
+		// in-flight lookahead frames if a user step just requested them.
+		if (
+			this.target === null &&
+			(!this.jobActive || !this.jobIsLookahead || this.activeJobGen !== this.generation)
+		) {
 			image.close();
 			return;
 		}
@@ -636,11 +645,21 @@ export class FrameDecoder {
 			return;
 		}
 
+		const currentLookahead =
+			this.jobActive && this.jobIsLookahead && this.activeJobGen === this.generation;
+		if (currentLookahead && frame === this.jobFrame) {
+			this.jobEmittedTarget = true;
+			this.storeFrame(frame, image);
+			return;
+		}
+
 		const gop = this.index.gops[frameGop];
-		const anchor = this.jobIsLookahead
-			? this.direction < 0
-				? gop.maxFrame
-				: gop.minFrame
+		const anchor = currentLookahead
+			? this.jobFast
+				? this.direction < 0
+					? gop.maxFrame
+					: gop.minFrame
+				: this.jobFrame
 			: (target ?? frame);
 		const keep = shouldKeepDecoded(
 			frame,
@@ -814,6 +833,19 @@ export class FrameDecoder {
 		return sample.frame >= 0 ? sample.frame : this.track!.frameCount + sampleIndex;
 	}
 
+	private isSkippedLeadingSample(sampleIndex: number, sample: VideoSample): boolean {
+		if (this.streamRandomAccessGop < 0 || sample.key || sample.frame < 0 || !this.index) {
+			return false;
+		}
+		const raGop = this.index.gops[this.streamRandomAccessGop];
+		return (
+			sampleIndex >= raGop.start &&
+			sampleIndex < raGop.end &&
+			raGop.keyFrame >= 0 &&
+			sample.frame < raGop.keyFrame
+		);
+	}
+
 	private async runJob(frame: number, fast: boolean, isLookahead: boolean, gen: number) {
 		if (this.disposed || !this.track || !this.index) return;
 		const targetSample = this.index.frameToSample[frame];
@@ -831,6 +863,7 @@ export class FrameDecoder {
 
 		this.activeJobGen = gen;
 		this.jobActive = true;
+		this.jobFrame = frame;
 		this.jobStartGop = startGopId;
 		this.jobGop = targetGopId;
 		this.jobIsLookahead = isLookahead;
@@ -854,10 +887,6 @@ export class FrameDecoder {
 				((this.streamGop === targetGopId || this.streamGop === startGopId) &&
 					this.streamNextSample >= startGop.start &&
 					this.streamNextSample <= targetSample);
-			// Which GOP we random-accessed without its preceding GOP in the DPB: any
-			// HEVC open-GOP RASL leading samples inside that GOP (`frame < keyFrame`)
-			// must be skipped so the decoder never errors on missing earlier references.
-			let randomAccessGop = -1;
 
 			let startSample: number;
 			if (canContinue) {
@@ -876,9 +905,7 @@ export class FrameDecoder {
 				startSample = startGop.start;
 				this.streamGop = startGopId;
 				this.streamNextSample = startSample;
-				if (!consecutiveForward) {
-					randomAccessGop = startGopId;
-				}
+				this.streamRandomAccessGop = consecutiveForward ? -1 : startGopId;
 			}
 
 			const biasBackward = this.direction < 0;
@@ -913,19 +940,12 @@ export class FrameDecoder {
 				}
 
 				const sample = track.samples[i];
-				// Skip undecodable open-GOP leading (RASL) frames in the GOP we random-accessed.
-				if (randomAccessGop >= 0 && !sample.key && sample.frame >= 0) {
-					const raGop = index.gops[randomAccessGop];
-					if (
-						i >= raGop.start &&
-						i < raGop.end &&
-						raGop.keyFrame >= 0 &&
-						sample.frame < raGop.keyFrame
-					) {
-						i += 1;
-						this.streamNextSample = i;
-						continue;
-					}
+				// Skip undecodable open-GOP leading (RASL) frames in the GOP we random-accessed,
+				// and ignore empty zero-size samples.
+				if (sample.size <= 0 || this.isSkippedLeadingSample(i, sample)) {
+					i += 1;
+					this.streamNextSample = i;
+					continue;
 				}
 
 				let data = this.reader.peek(sample.offset, sample.size);
@@ -963,7 +983,12 @@ export class FrameDecoder {
 						data
 					})
 				);
-				if (i === gop.start) this.streamGop = targetGopId;
+				if (i === gop.start) {
+					this.streamGop = targetGopId;
+					if (this.streamRandomAccessGop !== targetGopId) {
+						this.streamRandomAccessGop = -1;
+					}
+				}
 				i += 1;
 				this.streamNextSample = i;
 			}
@@ -1008,6 +1033,11 @@ export class FrameDecoder {
 							}
 						}
 						const sample = track.samples[i];
+						if (sample.size <= 0 || this.isSkippedLeadingSample(i, sample)) {
+							i += 1;
+							this.streamNextSample = i;
+							continue;
+						}
 						const data =
 							this.reader.peek(sample.offset, sample.size) ??
 							(await this.reader.slice(sample.offset, sample.size, false));
@@ -1043,8 +1073,10 @@ export class FrameDecoder {
 							const nextGop = index.gops[targetGopId + 1];
 							const keySample = track.samples[nextGop.start];
 							const keyData =
-								this.reader.peek(keySample.offset, keySample.size) ??
-								(await this.reader.slice(keySample.offset, keySample.size, false));
+								keySample.size > 0
+									? (this.reader.peek(keySample.offset, keySample.size) ??
+										(await this.reader.slice(keySample.offset, keySample.size, false)))
+									: null;
 							if (
 								keyData &&
 								!this.disposed &&
@@ -1061,6 +1093,7 @@ export class FrameDecoder {
 								);
 								this.streamGop = nextGop.id;
 								this.streamNextSample = nextGop.start + 1;
+								this.streamRandomAccessGop = -1;
 								await waitForIdle(decoder);
 							}
 						}
@@ -1072,6 +1105,7 @@ export class FrameDecoder {
 						) {
 							this.streamGop = -1;
 							this.streamNextSample = -1;
+							this.streamRandomAccessGop = -1;
 							this.inDecoder.clear();
 							await decoder.flush();
 						}
@@ -1089,12 +1123,16 @@ export class FrameDecoder {
 				this.jobActive = false;
 				this.activeJobGen = -1;
 				if (!this.disposed) {
-					if (this.pendingDecode && this.target !== null && !this.ring.has(this.target)) {
+					if (this.pendingDecode) {
 						this.pendingDecode = false;
-						const nextFrame = this.target;
-						const nextFast = this.velocity > 2;
-						const nextGen = this.generation;
-						void this.runJob(nextFrame, nextFast, false, nextGen);
+						if (this.target !== null && !this.ring.has(this.target)) {
+							const nextFrame = this.target;
+							const nextFast = this.velocity > 2;
+							const nextGen = this.generation;
+							void this.runJob(nextFrame, nextFast, false, nextGen);
+						} else if (this.target !== null && this.ring.has(this.target)) {
+							this.maybeLookahead(this.target);
+						}
 					} else if (!isLookahead && this.target !== null && this.ring.has(this.target)) {
 						this.maybeLookahead(this.target);
 					}

@@ -1,6 +1,7 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
 	ByteWindow,
+	FrameDecoder,
 	buildGopIndex,
 	hevcTemporalLayers,
 	isLowMemoryDevice,
@@ -11,7 +12,20 @@ import {
 	ringCapacity,
 	shouldKeepDecoded
 } from './frameDecoder';
-import type { VideoSample } from './demux';
+import type { VideoSample, VideoTrack } from './demux';
+
+let mockedTrack: VideoTrack | null = null;
+
+vi.mock('./demux', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('./demux')>();
+	return {
+		...actual,
+		readVideoTrack: vi.fn(async (file: Blob) => {
+			if (mockedTrack) return mockedTrack;
+			return actual.readVideoTrack(file);
+		})
+	};
+});
 
 function makeNalu(payload: number[]): Uint8Array {
 	const out = new Uint8Array(4 + payload.length);
@@ -177,5 +191,279 @@ describe('ring budget and eviction', () => {
 		expect(shouldKeepDecoded(50, 50, 0, 59, true, 16)).toBe(true);
 		// Forward reorder-ahead frames are kept even in fast mode.
 		expect(shouldKeepDecoded(53, 50, 0, 59, true, 16, 1)).toBe(true);
+	});
+});
+
+describe('FrameDecoder stepping and lookahead', () => {
+	const origVideoDecoder = globalThis.VideoDecoder;
+	const origEncodedVideoChunk = globalThis.EncodedVideoChunk;
+
+	afterEach(() => {
+		mockedTrack = null;
+		globalThis.VideoDecoder = origVideoDecoder;
+		globalThis.EncodedVideoChunk = origEncodedVideoChunk;
+	});
+
+	function makeSyntheticGop(frameCount: number): { blob: Blob; track: VideoTrack } {
+		const sampleSize = 16;
+		const bytes = new Uint8Array(frameCount * sampleSize);
+		const samples: VideoSample[] = [];
+		for (let i = 0; i < frameCount; i += 1) {
+			const offset = i * sampleSize;
+			// Length-prefixed H.264 IDR (0x65) for frame 0, reference P-slice (0x41) otherwise.
+			bytes[offset + 3] = sampleSize - 4;
+			bytes[offset + 4] = i === 0 ? 0x65 : 0x41;
+			samples.push({
+				offset,
+				size: sampleSize,
+				key: i === 0,
+				cts: i * 1000,
+				frame: i
+			});
+		}
+		const avcC = new Uint8Array([1, 0x64, 0, 0x2a, 0xff]);
+		return {
+			blob: new Blob([bytes]),
+			track: {
+				codec: 'avc1.64002a',
+				description: avcC,
+				codedWidth: 1920,
+				codedHeight: 1080,
+				rotation: 0,
+				timescale: 60000,
+				samples,
+				frameCount
+			}
+		};
+	}
+
+	function installMockWebCodecs(manualGate = false) {
+		const stats = {
+			decodeCalls: 0,
+			flushCalls: 0,
+			resetCalls: 0,
+			closedFrames: [] as number[],
+			pendingOutputs: [] as Array<{ timestamp: number; emit: () => void }>
+		};
+
+		class MockChunk {
+			type: 'key' | 'delta';
+			timestamp: number;
+			data: Uint8Array;
+			constructor(init: { type: 'key' | 'delta'; timestamp: number; data: Uint8Array }) {
+				this.type = init.type;
+				this.timestamp = init.timestamp;
+				this.data = init.data;
+			}
+		}
+
+		class MockVideoDecoder {
+			state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
+			decodeQueueSize = 0;
+			private output: (frame: VideoFrame) => void;
+			private listeners = new Map<string, Set<() => void>>();
+
+			static async isConfigSupported() {
+				return { supported: true };
+			}
+
+			constructor(init: { output: (frame: VideoFrame) => void; error: (err: unknown) => void }) {
+				this.output = init.output;
+			}
+
+			addEventListener(type: string, fn: () => void) {
+				let set = this.listeners.get(type);
+				if (!set) {
+					set = new Set();
+					this.listeners.set(type, set);
+				}
+				set.add(fn);
+			}
+
+			removeEventListener(type: string, fn: () => void) {
+				this.listeners.get(type)?.delete(fn);
+			}
+
+			private notifyDequeue() {
+				for (const fn of this.listeners.get('dequeue') ?? []) fn();
+			}
+
+			configure() {
+				this.state = 'configured';
+			}
+
+			decode(chunk: MockChunk) {
+				stats.decodeCalls += 1;
+				this.decodeQueueSize += 1;
+				const ts = chunk.timestamp;
+				const emit = () => {
+					this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
+					this.notifyDequeue();
+					if (this.state !== 'configured') return;
+					const frame = {
+						timestamp: ts,
+						close: () => {
+							stats.closedFrames.push(ts);
+						}
+					} as unknown as VideoFrame;
+					this.output(frame);
+				};
+				if (manualGate) {
+					stats.pendingOutputs.push({ timestamp: ts, emit });
+				} else {
+					queueMicrotask(emit);
+				}
+			}
+
+			async flush() {
+				stats.flushCalls += 1;
+				await new Promise((r) => setTimeout(r, 0));
+			}
+
+			reset() {
+				stats.resetCalls += 1;
+				this.decodeQueueSize = 0;
+				this.state = 'unconfigured';
+			}
+
+			close() {
+				this.state = 'closed';
+				this.decodeQueueSize = 0;
+			}
+		}
+
+		globalThis.EncodedVideoChunk = MockChunk as unknown as typeof EncodedVideoChunk;
+		globalThis.VideoDecoder = MockVideoDecoder as unknown as typeof VideoDecoder;
+		return stats;
+	}
+
+	async function settle(ticks = 6) {
+		for (let i = 0; i < ticks; i += 1) {
+			await new Promise((r) => setTimeout(r, 0));
+		}
+	}
+
+	test('forward and backward stepping past ring capacity does not flush or re-decode from keyframe', async () => {
+		const { blob, track } = makeSyntheticGop(60);
+		mockedTrack = track;
+		const stats = installMockWebCodecs(false);
+
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		// Forward step through frames 0..58 (past desktop ringCapacity of 24).
+		for (let f = 0; f <= 58; f += 1) {
+			decoder.request(f);
+			await settle(4);
+			expect(drawn[drawn.length - 1]).toBe(f);
+		}
+		expect(stats.flushCalls).toBe(0);
+		expect(stats.resetCalls).toBe(0);
+		expect(stats.decodeCalls).toBeLessThanOrEqual(60);
+
+		// Backward step from 58 down to 0.
+		const backStartDecodes = stats.decodeCalls;
+		for (let f = 57; f >= 0; f -= 1) {
+			decoder.request(f);
+			await settle(4);
+			expect(drawn[drawn.length - 1]).toBe(f);
+		}
+		expect(stats.flushCalls).toBe(0);
+		expect(stats.decodeCalls - backStartDecodes).toBeLessThanOrEqual(200);
+
+		decoder.dispose();
+	});
+
+	test('user step arriving mid-lookahead uses the in-flight frame without resetting', async () => {
+		const { blob, track } = makeSyntheticGop(60);
+		mockedTrack = track;
+		const stats = installMockWebCodecs(true);
+
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		// Request frame 0 and drain its outputs (frames 0 and 1, since stopSample = target + maxReorder + 1).
+		decoder.request(0);
+		await settle(4);
+		expect(stats.pendingOutputs.map((o) => o.timestamp)).toEqual([0, 1]);
+		stats.pendingOutputs.shift()!.emit();
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+
+		// Frame 1 is already in the ring; requesting it hits synchronously and kicks off lookahead for frame 2.
+		decoder.request(1);
+		await settle(4);
+		expect(drawn).toEqual([0, 1]);
+		expect(stats.pendingOutputs.map((o) => o.timestamp)).toEqual([2, 3]);
+
+		// User steps to frame 2 while lookahead for frame 2 is still in flight.
+		decoder.request(2);
+		// Release the in-flight lookahead output for frame 2 (and 3).
+		stats.pendingOutputs.shift()!.emit();
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+
+		expect(drawn).toEqual([0, 1, 2]);
+		expect(stats.resetCalls).toBe(0);
+		// Never re-decoded from keyframe: decoded only 0, 1, 2, 3.
+		expect(stats.decodeCalls).toBe(4);
+
+		decoder.dispose();
+	});
+
+	test('releaseFrames() during an in-flight lookahead closes late outputs instead of refilling ring', async () => {
+		const { blob, track } = makeSyntheticGop(60);
+		mockedTrack = track;
+		const stats = installMockWebCodecs(true);
+
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		// Decode frame 0 (+1), then hit ring on frame 1 to start lookahead for frame 2.
+		decoder.request(0);
+		await settle(4);
+		stats.pendingOutputs.shift()!.emit();
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+		decoder.request(1);
+		await settle(4);
+		expect(stats.pendingOutputs.map((o) => o.timestamp)).toEqual([2, 3]);
+
+		// Playback starts -> releaseFrames() clears ring and invalidates active lookahead.
+		decoder.releaseFrames();
+		stats.closedFrames.length = 0;
+
+		// Late outputs from the invalidated lookahead arrive: must be closed, not kept.
+		stats.pendingOutputs.shift()!.emit();
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+		expect(stats.closedFrames).toEqual([2, 3]);
+		expect(drawn).toEqual([0, 1]);
+
+		decoder.dispose();
 	});
 });

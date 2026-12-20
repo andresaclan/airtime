@@ -218,8 +218,8 @@ public final class VideoPlayer {
 	public func addStop(_ target: Int) -> Int {
 		let deferred = deferredScrubFrame
 		cancelDeferredScrub()
-		if let deferred, deferred != target, pendingFrame == nil {
-			pendingFrame = deferred
+		if let deferred {
+			pendingFrame = deferred != target ? deferred : nil
 		}
 		stopCount += 1
 		let token = stopCount
