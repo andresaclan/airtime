@@ -883,10 +883,11 @@ export class FrameDecoder {
 		try {
 			const decoder = this.ensureDecoder();
 			const canContinue =
-				inReorderBuffer ||
-				((this.streamGop === targetGopId || this.streamGop === startGopId) &&
-					this.streamNextSample >= startGop.start &&
-					this.streamNextSample <= targetSample);
+				!(isLeading && this.streamRandomAccessGop === targetGopId) &&
+				(inReorderBuffer ||
+					((this.streamGop === targetGopId || this.streamGop === startGopId) &&
+						this.streamNextSample >= startGop.start &&
+						this.streamNextSample <= targetSample));
 
 			let startSample: number;
 			if (canContinue) {

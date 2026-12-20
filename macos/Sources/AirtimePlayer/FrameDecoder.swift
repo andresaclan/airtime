@@ -578,6 +578,7 @@ public final class FrameDecoder: @unchecked Sendable {
 		let startGop = index.gops[startGopId]
 
 		let canContinue =
+			!(isLeading && queueState.streamRandomAccessGop == targetGopId) &&
 			(queueState.streamGop == targetGopId || queueState.streamGop == startGopId) &&
 			queueState.streamNextSample >= startGop.start &&
 			queueState.streamNextSample <= targetSample

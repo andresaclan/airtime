@@ -343,7 +343,7 @@ describe('FrameDecoder stepping and lookahead', () => {
 		}
 	}
 
-	test('forward and backward stepping past ring capacity does not flush or re-decode from keyframe', async () => {
+	test('forward stepping past ring capacity stays sequential without flushing, and backward stepping stays bounded', async () => {
 		const { blob, track } = makeSyntheticGop(60);
 		mockedTrack = track;
 		const stats = installMockWebCodecs(false);
@@ -367,7 +367,8 @@ describe('FrameDecoder stepping and lookahead', () => {
 		}
 		expect(stats.flushCalls).toBe(0);
 		expect(stats.resetCalls).toBe(0);
-		expect(stats.decodeCalls).toBeLessThanOrEqual(60);
+		// Every frame 0..58 plus 1 forward lookahead (frame 59) = 60 decodes, zero re-decodes.
+		expect(stats.decodeCalls).toBe(60);
 
 		// Backward step from 58 down to 0.
 		const backStartDecodes = stats.decodeCalls;
