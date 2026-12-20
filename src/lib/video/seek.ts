@@ -17,17 +17,30 @@ import { clearPresentedTime, lastPresentedTime } from './presentationState';
  *   between pointer moves. Setting `currentTime` again before it lands restarts
  *   that decode, so the picture freezes until the pointer stops. Instead one seek
  *   is in flight at a time and, when it lands, the next goes to the latest target.
- * - A preview (scrubCache.ts, drawn by VideoViewer) shows the target frame straight
- *   away from frames decoded in advance, until the video itself shows it.
+ * - An on-demand hardware decoder (frameDecoder.ts, drawn by VideoViewer) renders the
+ *   target frame directly from the MP4/MOV file without a pre-built scrub cache, until
+ *   the native video settles on it.
  */
 
 /** Shows a frame immediately, before the video's own seek lands. */
-export type SeekPreview = { show(frame: number): void };
+export type SeekPreview = {
+	show(frame: number): void;
+	/** True when the on-demand decoder is ready to drive the picture during active drags. */
+	active?(): boolean;
+};
 
 /** Dispatched on the video whenever `seek` changes the target, so the playhead can follow it. */
 export const SEEK_EVENT = 'airtime:seek';
 
+/** Idle pause before handing a dragged scrub target to `<video>` (avoids decoder contention). */
+const SCRUB_DEFER_MS = 80;
+
 const previews = new WeakMap<HTMLVideoElement, SeekPreview>();
+/** Deferred native seek while actively dragging with an on-demand preview decoder. */
+const deferred = new WeakMap<
+	HTMLVideoElement,
+	{ time: number; timing: FrameTiming; timer: ReturnType<typeof setTimeout> }
+>();
 /** Latest target, while it hasn't been handed to the video yet. */
 const pending = new WeakMap<HTMLVideoElement, { time: number; timing: FrameTiming }>();
 /** Logical target and cleanup identity survive native retries and timeline calibration. */
@@ -134,7 +147,7 @@ function start(video: HTMLVideoElement, time: number, timing: FrameTiming) {
 			timeout = setTimeout(() => {
 				// A newer step supersedes this missing picture. Retrying the old one can
 				// flash the requested frame during the detour, then jump back again.
-				if (pending.has(video)) {
+				if (pending.has(video) || deferred.has(video)) {
 					presented = true;
 					finish();
 					return;
@@ -190,27 +203,66 @@ export function isWatching(video: HTMLVideoElement): boolean {
 	return !video.paused && !probing.has(video);
 }
 
+function clearDeferred(video: HTMLVideoElement) {
+	const entry = deferred.get(video);
+	if (!entry) return;
+	clearTimeout(entry.timer);
+	deferred.delete(video);
+}
+
+/** Hands any deferred drag target to `<video>` immediately (called on pointer release). */
+export function commitScrub(video: HTMLVideoElement) {
+	const entry = deferred.get(video);
+	if (!entry) return;
+	clearTimeout(entry.timer);
+	deferred.delete(video);
+	if (inFlight.has(video)) pending.set(video, { time: entry.time, timing: entry.timing });
+	else {
+		pending.delete(video);
+		start(video, entry.time, entry.timing);
+	}
+}
+
 /** Seeks to `time` (a frame middle; see frames.ts), showing the frame at once where a preview can. */
-export function seek(video: HTMLVideoElement, time: number, timing: FrameTiming) {
+export function seek(
+	video: HTMLVideoElement,
+	time: number,
+	timing: FrameTiming,
+	options?: { scrubbing?: boolean }
+) {
 	// Seeking while the frame rate is measured (just after a video opens) ends the
 	// probe's playback, and the probe then leaves the playhead where the seek put it.
 	if (probing.delete(video)) video.pause();
-	previews.get(video)?.show(frameAt(time, timing));
-	if (inFlight.has(video)) pending.set(video, { time, timing });
-	else {
-		pending.delete(video);
-		start(video, time, timing);
+	const preview = previews.get(video);
+	preview?.show(frameAt(time, timing));
+	if (options?.scrubbing && preview?.active?.()) {
+		clearDeferred(video);
+		const timer = setTimeout(() => commitScrub(video), SCRUB_DEFER_MS);
+		deferred.set(video, { time, timing, timer });
+	} else {
+		clearDeferred(video);
+		if (inFlight.has(video)) pending.set(video, { time, timing });
+		else {
+			pending.delete(video);
+			start(video, time, timing);
+		}
 	}
 	video.dispatchEvent(new Event(SEEK_EVENT));
 }
 
 /** Where the playhead is headed: the latest seek target until it lands, else `currentTime`. */
 export function targetTime(video: HTMLVideoElement): number {
-	return pending.get(video)?.time ?? inFlight.get(video)?.time ?? mediaTime(video);
+	return (
+		deferred.get(video)?.time ??
+		pending.get(video)?.time ??
+		inFlight.get(video)?.time ??
+		mediaTime(video)
+	);
 }
 
 /** Forgets queued seeks, when the video is emptied for a new file. */
 export function clearSeeks(video: HTMLVideoElement) {
+	clearDeferred(video);
 	pending.delete(video);
 	inFlight.get(video)?.dispose();
 	inFlight.delete(video);
@@ -220,5 +272,5 @@ export function clearSeeks(video: HTMLVideoElement) {
 
 /** True while a seek from `seek` hasn't landed yet. */
 export function seekPending(video: HTMLVideoElement): boolean {
-	return pending.has(video) || inFlight.has(video);
+	return deferred.has(video) || pending.has(video) || inFlight.has(video);
 }

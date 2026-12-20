@@ -10,7 +10,7 @@
 	import { settledDisplayedFrame, trackPresentedFrames } from '$lib/video/presentedFrame';
 	import { mediaTime, mediaTimelineKnown, MEDIA_TIMELINE_EVENT } from '$lib/video/mediaTime';
 	import { pictureBox } from '$lib/video/pictureBox';
-	import { ScrubCache } from '$lib/video/scrubCache';
+	import { FrameDecoder, type Rotation } from '$lib/video/frameDecoder';
 	import {
 		clearSeeks,
 		isProbing,
@@ -133,7 +133,7 @@
 		}
 	}
 
-	// ---- Scrub preview: cached frames drawn over the video until its seek lands ----
+	// ---- On-demand hardware frame preview (no scrub cache) ----
 
 	let previewCanvas: HTMLCanvasElement | null = $state(null);
 	/** Frame on the preview canvas while it covers the video; null when hidden. */
@@ -141,10 +141,15 @@
 	let videoBox = $state({ left: 0, top: 0, width: 0, height: 0 });
 	/** The video element's own size, which pan percentages are taken of. */
 	let elementSize = $state({ width: 0, height: 0 });
-	let scrubCache: ScrubCache | null = null;
+	let frameDecoder: FrameDecoder | null = null;
 
 	function previewTiming(): FrameTiming | null {
-		if (!frameTimes?.length || !scrubCache || frameTimes.length !== scrubCache.frameCount) {
+		if (
+			!frameTimes?.length ||
+			!frameDecoder ||
+			!frameDecoder.ready ||
+			frameTimes.length !== frameDecoder.frameCount
+		) {
 			return null;
 		}
 		return { fps: frameRate, frameTimes, editGap };
@@ -168,59 +173,69 @@
 
 	function hidePreview() {
 		previewFrame = null;
-		scrubCache?.cancel();
+		frameDecoder?.cancel();
 	}
 
-	// The cached frame nearest the target, when it's nearer than what's on screen: the
-	// exact frame once it's built, and until then the nearest one (a group's keyframe at
-	// worst), so a scrub ahead of the cache still moves instead of freezing. The video
-	// takes over as soon as it lands on the target.
+	// Decodes the target frame on demand directly from the file with WebCodecs, so
+	// scrubbing and stepping stay instant without pre-building a scrub cache. The native
+	// video takes over as soon as it lands on the target.
 	function showPreview(frame: number) {
-		if (!scrubCache || !previewTiming()) return;
-		scrubCache.focus(frame);
+		if (!frameDecoder) return;
 		previewTarget = frame;
 		if (videoShows(frame)) return hidePreview();
-		const nearest = scrubCache.nearest(frame, offTarget(previewFrame ?? videoPresented));
-		if (nearest === null) scrubCache.cancel();
-		else scrubCache.request(nearest);
+		if (!previewTiming()) return;
+		frameDecoder.request(frame, offTarget(previewFrame ?? videoPresented));
 	}
 
-	function drawPreview(frame: number, image: VideoFrame) {
+	function drawPreview(frame: number, image: VideoFrame, rotation: Rotation) {
 		if (!previewCanvas || !videoElement || !videoElement.paused) return;
 		if (previewTarget === null || videoShows(previewTarget)) return;
 		if (offTarget(frame) > offTarget(previewFrame ?? videoPresented)) return;
 		const context = previewCanvas.getContext('2d');
 		if (!context) return;
-		if (previewCanvas.width !== image.displayWidth) previewCanvas.width = image.displayWidth;
-		if (previewCanvas.height !== image.displayHeight) previewCanvas.height = image.displayHeight;
-		context.drawImage(image, 0, 0);
+		const quarterTurn = rotation === 90 || rotation === 270;
+		const width = quarterTurn ? image.displayHeight : image.displayWidth;
+		const height = quarterTurn ? image.displayWidth : image.displayHeight;
+		if (previewCanvas.width !== width) previewCanvas.width = width;
+		if (previewCanvas.height !== height) previewCanvas.height = height;
+		if (rotation === 0) {
+			context.drawImage(image, 0, 0);
+		} else {
+			context.save();
+			context.translate(width / 2, height / 2);
+			context.rotate((rotation * Math.PI) / 180);
+			context.drawImage(image, -image.displayWidth / 2, -image.displayHeight / 2);
+			context.restore();
+		}
 		previewFrame = frame;
 	}
 
 	$effect(() => {
 		const file = videoFile;
-		if (!file || !ScrubCache.supported()) return;
-		const cache = new ScrubCache(
+		if (!file || !FrameDecoder.supported()) return;
+		const decoder = new FrameDecoder(
 			file,
-			(frame, image) => drawPreview(frame, image),
+			(frame, image, rotation) => drawPreview(frame, image, rotation),
 			() => {
-				if (scrubCache === cache) scrubCache = null;
+				if (frameDecoder === decoder) frameDecoder = null;
 				hidePreview();
 			},
-			(frame) => {
-				// Built while the picture is a nearby stand-in: swap in the nearest frame now
-				// built, which may be one already asked for rather than this one.
-				if (!videoElement?.paused || previewTarget === null || videoShows(previewTarget)) return;
-				const onScreen = offTarget(previewFrame ?? videoPresented);
-				if (offTarget(frame) >= onScreen) return;
-				const nearest = cache.nearest(previewTarget, onScreen);
-				if (nearest !== null) cache.request(nearest);
+			() => {
+				if (
+					frameDecoder === decoder &&
+					previewTarget !== null &&
+					videoElement?.paused &&
+					!videoShows(previewTarget) &&
+					previewTiming()
+				) {
+					decoder.request(previewTarget, offTarget(previewFrame ?? videoPresented));
+				}
 			}
 		);
-		scrubCache = cache;
+		frameDecoder = decoder;
 		return () => {
-			cache.dispose();
-			if (scrubCache === cache) scrubCache = null;
+			decoder.dispose();
+			if (frameDecoder === decoder) frameDecoder = null;
 			hidePreview();
 		};
 	});
@@ -228,7 +243,14 @@
 	$effect(() => {
 		const video = videoElement;
 		if (!video) return;
-		const unregister = registerSeekPreview(video, { show: showPreview });
+		const unregister = registerSeekPreview(video, {
+			show: showPreview,
+			active: () => Boolean(previewTiming())
+		});
+		const onPlay = () => {
+			frameDecoder?.releaseFrames();
+			hidePreview();
+		};
 		const onSeek = () => {
 			if (!detectionStarted) soughtBeforeDetection = true;
 			handleTimeUpdate();
@@ -302,7 +324,7 @@
 		video.addEventListener('emptied', emptied);
 		video.addEventListener('seeking', seeking);
 		video.addEventListener('seeked', seeked);
-		video.addEventListener('play', hidePreview);
+		video.addEventListener('play', onPlay);
 		return () => {
 			unregister();
 			clearSeeks(video);
@@ -315,7 +337,7 @@
 			video.removeEventListener('emptied', emptied);
 			video.removeEventListener('seeking', seeking);
 			video.removeEventListener('seeked', seeked);
-			video.removeEventListener('play', hidePreview);
+			video.removeEventListener('play', onPlay);
 		};
 	});
 

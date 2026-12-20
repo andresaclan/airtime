@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
 	clearSeeks,
+	commitScrub,
 	isProbing,
 	isWatching,
 	registerSeekPreview,
@@ -279,5 +280,54 @@ describe('seeking during a frame-rate probe', () => {
 		seek(element, 0.25, timing);
 		expect(fake.paused).toBe(true);
 		expect(isProbing(element)).toBe(false);
+	});
+});
+
+describe('deferred native seeks during active scrub', () => {
+	test('defers native seeks while preview is active and commits on release or idle', () => {
+		vi.useFakeTimers();
+		const fake = new FakeVideo();
+		const element = fake as unknown as HTMLVideoElement;
+		const shown: number[] = [];
+		const unregister = registerSeekPreview(element, {
+			show: (frame) => shown.push(frame),
+			active: () => true
+		});
+
+		seek(element, 0.15, timing, { scrubbing: true });
+		seek(element, 0.25, timing, { scrubbing: true });
+		seek(element, 0.35, timing, { scrubbing: true });
+		expect(shown).toEqual([1, 2, 3]);
+		expect(fake.assigned).toEqual([]);
+		expect(targetTime(element)).toBe(0.35);
+		expect(seekPending(element)).toBe(true);
+
+		commitScrub(element);
+		expect(fake.assigned).toEqual([0.35]);
+		fake.land();
+		expect(seekPending(element)).toBe(false);
+
+		// Idle pause also commits automatically without pointerup.
+		seek(element, 0.45, timing, { scrubbing: true });
+		expect(fake.assigned).toEqual([0.35]);
+		vi.advanceTimersByTime(80);
+		expect(fake.assigned).toEqual([0.35, 0.45]);
+		fake.land();
+		expect(seekPending(element)).toBe(false);
+		unregister();
+	});
+
+	test('seeks natively immediately during scrub when preview is inactive', () => {
+		const fake = new FakeVideo();
+		const element = fake as unknown as HTMLVideoElement;
+		const unregister = registerSeekPreview(element, {
+			show: () => {},
+			active: () => false
+		});
+
+		seek(element, 0.15, timing, { scrubbing: true });
+		expect(fake.assigned).toEqual([0.15]);
+		fake.land();
+		unregister();
 	});
 });
