@@ -154,11 +154,21 @@ public final class VideoPlayer {
 		if let decoder = await FrameDecoder.open(url: url, track: track, moov: moov, transform: transform, displaySize: displaySize),
 			generation == self.generation
 		{
-			decoder.setOutputHandler { [weak self] decoded in
-				Task { @MainActor [weak self] in
-					self?.receivePreview(decoded, generation: generation)
+			decoder.setHandlers(
+				onFrame: { [weak self] decoded in
+					Task { @MainActor [weak self] in
+						self?.receivePreview(decoded, generation: generation)
+					}
+				},
+				onUnsupported: { [weak self] in
+					Task { @MainActor [weak self] in
+						guard let self, self.generation == generation else { return }
+						self.frameDecoder = nil
+						self.previewFrame = nil
+						self.commitDeferredScrub()
+					}
 				}
-			}
+			)
 			frameDecoder = decoder
 		}
 		guard generation == self.generation else { throw CancellationError() }
@@ -206,7 +216,11 @@ public final class VideoPlayer {
 	/// is always one the athlete saw, even when more steps follow before the decoder catches
 	/// up. Registered at once, when the mark is asked for; `waitForStop` then waits for it.
 	public func addStop(_ target: Int) -> Int {
+		let deferred = deferredScrubFrame
 		cancelDeferredScrub()
+		if let deferred, deferred != target, pendingFrame == nil {
+			pendingFrame = deferred
+		}
 		stopCount += 1
 		let token = stopCount
 		if info == nil {
@@ -403,7 +417,6 @@ public final class VideoPlayer {
 	private func commitDeferredScrub() {
 		guard let target = deferredScrubFrame else { return }
 		cancelDeferredScrub()
-		frameDecoder?.cancelPending()
 		requestSeek(target)
 	}
 
@@ -524,7 +537,14 @@ public final class VideoPlayer {
 			// (below) only as a picture of that same frame.
 			if previewFrame != nil {
 				previewClear?.cancel()
-				previewFrame = frameDecoder?.cachedFrame(target)
+				if let exact = frameDecoder?.cachedFrame(target) {
+					previewFrame = exact
+				} else if target != frame || !stops.isEmpty {
+					// Never cover a stop or intermediate seek with another frame's preview;
+					// when settling on the final target, keep the current cover through the
+					// 34 ms handover below so AVPlayerLayer doesn't flash the pre-drag frame.
+					previewFrame = nil
+				}
 			}
 			onPresent?(target)
 			resumeStops(target)

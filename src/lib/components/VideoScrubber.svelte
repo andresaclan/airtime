@@ -79,8 +79,6 @@
 	let trackRef: HTMLDivElement | null = $state(null);
 	let containerRef: HTMLDivElement | null = $state(null);
 	let isDragging = $state(false);
-	/** Cached track rect while dragging, so pointermove never forces a layout reflow. */
-	let dragTrackRect: DOMRect | null = null;
 	/** Last frame sought during a mouse drag, to skip redundant seeks within one frame. */
 	let lastDragFrame: number | null = null;
 	/** Where a press that landed on a mark started; null once it moves off into a drag. */
@@ -201,7 +199,7 @@
 
 	function moveTouch(event: PointerEvent) {
 		if (!touch || !videoElement || !trackRef) return;
-		const rect = dragTrackRect ?? trackRef.getBoundingClientRect();
+		const rect = trackRef.getBoundingClientRect();
 		const wasPrecise = precise;
 		if (!precise) {
 			touch.anchorY = Math.max(touch.anchorY, event.clientY);
@@ -342,8 +340,8 @@
 		return frameSeekTime(clampFrame(frame, duration, timing), timing, duration);
 	}
 
-	function getFrameFromPosition(clientX: number, rect?: DOMRect | null): number {
-		const box = rect ?? trackRef?.getBoundingClientRect();
+	function getFrameFromPosition(clientX: number): number {
+		const box = trackRef?.getBoundingClientRect();
 		if (!box || box.width <= 0 || duration <= 0) return 0;
 		const percent = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
 		return clampFrame(frameAt(percent * duration, timing), duration, timing);
@@ -380,7 +378,6 @@
 		activePointer = event.pointerId;
 
 		isDragging = true;
-		dragTrackRect = trackRef.getBoundingClientRect();
 		lastDragFrame = null;
 		keepPaused = false;
 		wasPlayingBeforeScrub = isWatching(videoElement);
@@ -398,9 +395,7 @@
 		// On a mark: its exact frame, until the press moves off into a drag.
 		const mark = markNear(event.clientX, event.clientY, event.pointerType);
 		markPressX = mark ? event.clientX : null;
-		const frame = mark
-			? frameOf(mark.time, timing)
-			: getFrameFromPosition(event.clientX, dragTrackRect);
+		const frame = mark ? frameOf(mark.time, timing) : getFrameFromPosition(event.clientX);
 		lastDragFrame = frame;
 		seek(videoElement, frameSeek(frame), timing, { scrubbing: true });
 	}
@@ -416,7 +411,7 @@
 			markPressX = null;
 		}
 
-		const frame = getFrameFromPosition(event.clientX, dragTrackRect);
+		const frame = getFrameFromPosition(event.clientX);
 		if (frame === lastDragFrame) return;
 		lastDragFrame = frame;
 		seek(videoElement, frameSeek(frame), timing, { scrubbing: true });
@@ -430,7 +425,6 @@
 		}
 		activePointer = null;
 		isDragging = false;
-		dragTrackRect = null;
 		lastDragFrame = null;
 		markPressX = null;
 		if (touch) endTouch(event);

@@ -47,6 +47,8 @@ public struct VideoGop: Equatable, Sendable {
 public struct VideoTrackIndex: Sendable {
 	public var codecKind: VideoCodecKind
 	public var nalLengthSize: Int
+	/// Number of HEVC temporal layers from `hvcC` (0 if unknown, 1 for AVC/other).
+	public var numTemporalLayers: Int
 	public var timescale: Double
 	public var samples: [VideoSample]
 	public var frameCount: Int
@@ -59,6 +61,7 @@ public struct VideoTrackIndex: Sendable {
 	public static func build(
 		codecKind: VideoCodecKind,
 		nalLengthSize: Int,
+		numTemporalLayers: Int = 1,
 		timescale: Double,
 		samples: [VideoSample],
 		frameCount: Int
@@ -91,6 +94,7 @@ public struct VideoTrackIndex: Sendable {
 		return VideoTrackIndex(
 			codecKind: codecKind,
 			nalLengthSize: nalLengthSize,
+			numTemporalLayers: numTemporalLayers,
 			timescale: timescale,
 			samples: samples,
 			frameCount: frameCount,
@@ -117,7 +121,7 @@ public struct VideoTrackIndex: Sendable {
 				let stco = r.child(stbl, "stco") ?? r.child(stbl, "co64")
 			else { return nil }
 
-			let (codecKind, nalLen) = parseCodecInfo(r, stsd: stsd)
+			let (codecKind, nalLen, temporalLayers) = parseCodecInfo(r, stsd: stsd)
 			guard let sizes = parseStsz(r, stsz: stsz), !sizes.isEmpty else { return nil }
 			guard let stscEntries = r.entries(stsc, size: { _ in 12 }, read: { o, _ -> (Int, Int)? in
 				guard let first = r.u32(o), let per = r.u32(o + 4) else { return nil }
@@ -159,6 +163,7 @@ public struct VideoTrackIndex: Sendable {
 			return build(
 				codecKind: codecKind,
 				nalLengthSize: nalLen,
+				numTemporalLayers: temporalLayers,
 				timescale: tables.timescale,
 				samples: samples,
 				frameCount: presentedTicks.count
@@ -173,9 +178,11 @@ public struct VideoTrackIndex: Sendable {
 	public static func isNonReferenceSample(
 		codecKind: VideoCodecKind,
 		lengthSize: Int,
+		numTemporalLayers: Int = 1,
 		bytes: UnsafeBufferPointer<UInt8>
 	) -> Bool {
 		guard codecKind == .avc || codecKind == .hevc, lengthSize >= 1, lengthSize <= 4 else { return false }
+		if codecKind == .hevc && numTemporalLayers < 1 { return false }
 		var offset = 0
 		var sawVcl = false
 		let count = bytes.count
@@ -195,12 +202,16 @@ public struct VideoTrackIndex: Sendable {
 					if nri != 0 { return false }
 				}
 			} else {
+				if len < 2 { return false }
 				let nalType = (b0 >> 1) & 0x3f
 				if nalType <= 31 {
 					sawVcl = true
 					// ITU-T H.265 Table 7-1 strictly non-reference VCL picture types:
 					// 0=TRAIL_N, 2=TSA_N, 4=STSA_N, 6=RADL_N, 8=RASL_N.
 					if nalType > 8 || (nalType & 1) == 1 { return false }
+					// Must sit on the highest temporal layer so no higher layer can reference it.
+					let temporalIdPlus1 = Int(bytes[offset + 1] & 0x07)
+					if temporalIdPlus1 < numTemporalLayers { return false }
 				}
 			}
 			offset += len
@@ -337,23 +348,25 @@ private struct BoxReader {
 	}
 }
 
-private func parseCodecInfo(_ r: BoxReader, stsd: BoxSpan) -> (VideoCodecKind, Int) {
+private func parseCodecInfo(_ r: BoxReader, stsd: BoxSpan) -> (VideoCodecKind, Int, Int) {
 	let entryStart = stsd.start + stsd.headerSize + 8
-	guard let entry = r.boxes(entryStart, stsd.end).first else { return (.other, 4) }
+	guard let entry = r.boxes(entryStart, stsd.end).first else { return (.other, 4, 1) }
 	let body = entry.start + entry.headerSize
-	guard body + 78 <= entry.end else { return (.other, 4) }
+	guard body + 78 <= entry.end else { return (.other, 4, 1) }
 	let children = r.boxes(body + 78, entry.end)
 	if let avcC = children.first(where: { $0.type == "avcC" }) {
 		let p = avcC.start + avcC.headerSize
 		let len = r.u8(p + 4).map { Int($0 & 0x03) + 1 } ?? 4
-		return (.avc, len)
+		return (.avc, len, 1)
 	}
 	if let hvcC = children.first(where: { $0.type == "hvcC" }) {
 		let p = hvcC.start + hvcC.headerSize
-		let len = r.u8(p + 21).map { Int($0 & 0x03) + 1 } ?? 4
-		return (.hevc, len)
+		let b21 = r.u8(p + 21)
+		let len = b21.map { Int($0 & 0x03) + 1 } ?? 4
+		let temporalLayers = b21.map { Int(($0 >> 3) & 0x07) } ?? 0
+		return (.hevc, len, temporalLayers)
 	}
-	return (.other, 4)
+	return (.other, 4, 1)
 }
 
 private func parseStsz(_ r: BoxReader, stsz: BoxSpan) -> [Int]? {
@@ -377,7 +390,7 @@ private func computeSampleOffsets(chunkOffsets: [UInt64], stsc: [(Int, Int)], si
 	for run in 0..<stsc.count {
 		let first = stsc[run].0 - 1
 		let last = run + 1 < stsc.count ? stsc[run + 1].0 - 1 : chunkOffsets.count
-		guard first >= 0 else { return nil }
+		guard first >= 0, first <= last, last <= chunkOffsets.count, stsc[run].1 >= 0 else { return nil }
 		for chunk in first..<last where sample < sizes.count {
 			guard chunk < chunkOffsets.count else { return nil }
 			var offset = chunkOffsets[chunk]

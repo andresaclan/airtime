@@ -43,11 +43,11 @@ Some moves use something faster than an exact seek:
 
 Measured with `frame-check --bench` (Apple M1 Max, 0 s build):
 
-| File                 | Step forward | Step back | On-demand sweep (fwd) | On-demand step (back) |
-| -------------------- | ------------ | --------- | --------------------- | --------------------- |
-| 1080p H.264, 60 fps  | 4.5 ms       | 0.2 ms    | 3.5 ms                | 0.0 ms                |
-| 1080p H.264, 240 fps | 4.3 ms       | 0.2 ms    | 5.7 ms                | 0.0 ms                |
-| 4K HEVC, 60 fps      | 1.3 ms       | 0.4 ms    | 8.7 ms                | 0.0 ms                |
+| File                 | Step forward | Step back | On-demand sweep (fwd) | On-demand sweep (back) |
+| -------------------- | ------------ | --------- | --------------------- | ---------------------- |
+| 1080p H.264, 60 fps  | 4.1 ms       | 0.2 ms    | 3.5 ms                | 8.7 ms                 |
+| 1080p H.264, 240 fps | 4.4 ms       | 0.2 ms    | 5.6 ms                | 19.6 ms                |
+| 4K HEVC, 60 fps      | 1.2 ms       | 0.4 ms    | 8.6 ms                | 33.0 ms                |
 
 The first backward step after moving forward is slower (about 70–130 ms), because AVFoundation has to build up its cache of recent frames.
 

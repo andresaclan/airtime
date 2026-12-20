@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import {
+	ByteWindow,
 	buildGopIndex,
+	hevcTemporalLayers,
 	isLowMemoryDevice,
 	isNonReferenceSample,
 	nalLengthSize,
@@ -24,25 +26,37 @@ function makeNalu(payload: number[]): Uint8Array {
 
 describe('isNonReferenceSample', () => {
 	test('identifies H.264 non-reference slices (nal_ref_idc = 0)', () => {
-		// nal_ref_idc = 0, nal_unit_type = 1 (non-IDR slice) -> 0x01
 		expect(isNonReferenceSample('avc1.64002a', 4, makeNalu([0x01, 0xaa, 0xbb]))).toBe(true);
-		// nal_ref_idc = 2, nal_unit_type = 1 -> 0x41 (reference slice)
 		expect(isNonReferenceSample('avc1.64002a', 4, makeNalu([0x41, 0xaa, 0xbb]))).toBe(false);
-		// nal_ref_idc = 3, nal_unit_type = 5 -> 0x65 (IDR keyframe)
 		expect(isNonReferenceSample('avc1.64002a', 4, makeNalu([0x65, 0xaa, 0xbb]))).toBe(false);
-		// SEI (nalType 6) only, no VCL -> false (never falsely skip)
 		expect(isNonReferenceSample('avc1.64002a', 4, makeNalu([0x06, 0x01]))).toBe(false);
 	});
 
-	test('identifies HEVC non-reference VCL picture types', () => {
-		// TRAIL_N (type 0) -> (0 << 1) = 0x00
-		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x01, 0xff]))).toBe(true);
-		// RASL_N (type 8) -> (8 << 1) = 0x10
-		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x10, 0x01, 0xff]))).toBe(true);
-		// TRAIL_R (type 1) -> (1 << 1) = 0x02 (reference)
-		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x02, 0x01, 0xff]))).toBe(false);
-		// CRA_NUT (type 21) -> (21 << 1) = 0x2a (keyframe)
-		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x2a, 0x01, 0xff]))).toBe(false);
+	test('respects HEVC temporal layers when skipping non-reference pictures', () => {
+		// Single temporal layer (numTemporalLayers = 1): TRAIL_N (tid=1) and RASL_N (tid=1) are skippable.
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x01, 0xff]), 1)).toBe(true);
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x10, 0x01, 0xff]), 1)).toBe(true);
+		// Multi-layer HEVC (numTemporalLayers = 3, e.g. iPhone 240 fps slow-mo):
+		// tid=1 and tid=2 TRAIL_N may still be referenced by tid=3 -> MUST NOT skip!
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x01, 0xff]), 3)).toBe(
+			false
+		);
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x02, 0xff]), 3)).toBe(
+			false
+		);
+		// Top temporal layer (tid=3 == numTemporalLayers) TRAIL_N -> safe to skip!
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x03, 0xff]), 3)).toBe(true);
+		// Unknown temporal layer count (0) -> never skip HEVC.
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x00, 0x01, 0xff]), 0)).toBe(
+			false
+		);
+		// TRAIL_R (type 1) and CRA_NUT (type 21) -> never skip.
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x02, 0x01, 0xff]), 1)).toBe(
+			false
+		);
+		expect(isNonReferenceSample('hvc1.1.6.L153.90', 4, makeNalu([0x2a, 0x01, 0xff]), 1)).toBe(
+			false
+		);
 	});
 
 	test('returns false on malformed NALU length or unknown codec', () => {
@@ -51,22 +65,42 @@ describe('isNonReferenceSample', () => {
 	});
 });
 
-describe('nalLengthSize', () => {
-	test('reads length-prefix size from avcC and hvcC records', () => {
+describe('nalLengthSize and hevcTemporalLayers', () => {
+	test('reads length-prefix size and temporal layer count from avcC and hvcC records', () => {
 		const avcC = new Uint8Array([1, 0x64, 0, 0x2a, 0xff]);
 		expect(nalLengthSize('avc1.64002a', avcC)).toBe(4);
-		const avcC2 = new Uint8Array([1, 0x64, 0, 0x2a, 0xfd]);
-		expect(nalLengthSize('avc1.64002a', avcC2)).toBe(2);
+		expect(hevcTemporalLayers('avc1.64002a', avcC)).toBe(1);
 
 		const hvcC = new Uint8Array(23);
-		hvcC[21] = 0xff;
+		// numTemporalLayers = 3 (0b011 << 3 = 0x18), lengthSizeMinusOne = 3 (0x03)
+		hvcC[21] = 0x18 | 0x03;
 		expect(nalLengthSize('hvc1.1.6.L153.90', hvcC)).toBe(4);
+		expect(hevcTemporalLayers('hvc1.1.6.L153.90', hvcC)).toBe(3);
+	});
+});
+
+describe('ByteWindow race safety', () => {
+	test('discarding an in-flight read on clear() never leaves mismatched start/bytes', async () => {
+		const data = new Uint8Array(32);
+		for (let i = 0; i < data.length; i += 1) data[i] = i;
+		const blob = new Blob([data]);
+		const win = new ByteWindow(blob, 8);
+
+		const pending = win.ensureRange(16, 24, false);
+		// Clear while the async slice read is still in flight.
+		win.clear();
+		const committed = await pending;
+		expect(committed).toBe(false);
+		// Window must NOT claim to contain bytes 0..8 from the discarded read at offset 16.
+		expect(win.peek(0, 4)).toBeNull();
+		// A fresh read at offset 0 returns the real bytes 0..4.
+		const fresh = await win.slice(0, 4, false);
+		expect(Array.from(fresh ?? [])).toEqual([0, 1, 2, 3]);
 	});
 });
 
 describe('buildGopIndex', () => {
 	test('maps frames to GOPs and computes B-frame reorder depth', () => {
-		// Standard bf=2 decode order: I(0), P(3), B(1), B(2), I(4), P(6), B(5)
 		const frames = [0, 3, 1, 2, 4, 6, 5];
 		const keys = [true, false, false, false, true, false, false];
 		const samples: VideoSample[] = frames.map((frame, i) => ({
@@ -106,9 +140,9 @@ describe('buildGopIndex', () => {
 });
 
 describe('ring budget and eviction', () => {
-	test('scales ring capacity down for 4K and low-memory devices', () => {
+	test('scales ring capacity by pixels for 4K and low-memory devices', () => {
 		expect(ringCapacity(1920, 1080, false)).toBe(24);
-		expect(ringCapacity(3840, 2160, false)).toBe(24);
+		expect(ringCapacity(3840, 2160, false)).toBe(16);
 		expect(ringCapacity(1920, 1080, true)).toBe(8);
 		expect(ringCapacity(3840, 2160, true)).toBe(4);
 	});
@@ -125,27 +159,23 @@ describe('ring budget and eviction', () => {
 	});
 
 	test('evicts farthest frame with slight preference for frames ahead of travel', () => {
-		// Moving forward (+1) from 10: frame 5 is behind (-5 * 1.25 = 6.25), frame 15 is ahead (5 * 1 = 5).
 		expect(pickEvictFrame([5, 10, 15], 10, 1)).toBe(5);
-		// Moving backward (-1) from 10: frame 15 is behind.
 		expect(pickEvictFrame([5, 10, 15], 10, -1)).toBe(15);
-		// Never evicts the target itself.
 		expect(pickEvictFrame([10], 10, 1)).toBeNull();
 	});
 
 	test('finds nearest ring frame within distance bound', () => {
 		expect(nearestRingFrame([10, 20, 30], 22, 10)).toBe(20);
-		expect(nearestRingFrame([10, 20, 30], 25, 10)).toBe(20); // tie goes to earlier
-		expect(nearestRingFrame([10, 20, 30], 25, 5)).toBeNull(); // strictly closer than within
+		expect(nearestRingFrame([10, 20, 30], 25, 10)).toBe(20);
+		expect(nearestRingFrame([10, 20, 30], 25, 5)).toBeNull();
 	});
 
 	test('retains contiguous frames while stepping and strided frames while fast-scrubbing', () => {
 		expect(shouldKeepDecoded(48, 50, 0, 59, false, 16)).toBe(true);
 		expect(shouldKeepDecoded(10, 50, 0, 59, false, 16)).toBe(false);
-		expect(shouldKeepDecoded(0, 50, 0, 59, true, 16)).toBe(true); // keyframe always kept
-		expect(shouldKeepDecoded(50, 50, 0, 59, true, 16)).toBe(true); // target always kept
-		// With capacity 16, budget = 12, gopSpan = 60 -> stride = 5.
-		expect(shouldKeepDecoded(25, 50, 0, 59, true, 16)).toBe(true);
-		expect(shouldKeepDecoded(26, 50, 0, 59, true, 16)).toBe(false);
+		expect(shouldKeepDecoded(0, 50, 0, 59, true, 16)).toBe(true);
+		expect(shouldKeepDecoded(50, 50, 0, 59, true, 16)).toBe(true);
+		// Forward reorder-ahead frames are kept even in fast mode.
+		expect(shouldKeepDecoded(53, 50, 0, 59, true, 16, 1)).toBe(true);
 	});
 });

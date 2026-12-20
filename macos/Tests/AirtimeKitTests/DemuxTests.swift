@@ -23,14 +23,23 @@ struct DemuxTests {
 		#expect(!avcRef.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .avc, lengthSize: 4, bytes: $0) })
 		#expect(!avcIdr.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .avc, lengthSize: 4, bytes: $0) })
 
-		let hevcTrailN = makeNalu([0x00, 0x01, 0xff])
-		let hevcRaslN = makeNalu([0x10, 0x01, 0xff])
+		let hevcTrailNTid1 = makeNalu([0x00, 0x01, 0xff])
+		let hevcTrailNTid2 = makeNalu([0x00, 0x02, 0xff])
+		let hevcTrailNTid3 = makeNalu([0x00, 0x03, 0xff])
+		let hevcRaslNTid1 = makeNalu([0x10, 0x01, 0xff])
 		let hevcTrailR = makeNalu([0x02, 0x01, 0xff])
 		let hevcCra = makeNalu([0x2a, 0x01, 0xff])
-		#expect(hevcTrailN.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, bytes: $0) })
-		#expect(hevcRaslN.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, bytes: $0) })
-		#expect(!hevcTrailR.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, bytes: $0) })
-		#expect(!hevcCra.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, bytes: $0) })
+		// Single temporal layer: TRAIL_N and RASL_N on tid=1 are skippable.
+		#expect(hevcTrailNTid1.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 1, bytes: $0) })
+		#expect(hevcRaslNTid1.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 1, bytes: $0) })
+		// Multi-layer HEVC (e.g. 3 layers): lower layers must NOT be skipped, only top layer (tid=3).
+		#expect(!hevcTrailNTid1.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 3, bytes: $0) })
+		#expect(!hevcTrailNTid2.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 3, bytes: $0) })
+		#expect(hevcTrailNTid3.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 3, bytes: $0) })
+		// Unknown layer count (0): never skip.
+		#expect(!hevcTrailNTid1.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 0, bytes: $0) })
+		#expect(!hevcTrailR.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 1, bytes: $0) })
+		#expect(!hevcCra.withUnsafeBufferPointer { VideoTrackIndex.isNonReferenceSample(codecKind: .hevc, lengthSize: 4, numTemporalLayers: 1, bytes: $0) })
 	}
 
 	@Test("builds GOP index and parses fixture moov tables")

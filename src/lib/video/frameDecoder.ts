@@ -9,8 +9,8 @@
  *   without resetting or re-decoding from keyframes.
  * - Backward stepping and scrubs keep a tiny pixel-budgeted ring of recently decoded
  *   `VideoFrame`s around the playhead (evicted by distance and cleared on playback or
- *   backgrounding), skip non-reference B-frames when chasing across a GOP, and
- *   look ahead one GOP when scrubbing backward.
+ *   backgrounding), skip strictly non-reference H.264/HEVC B-frames when chasing
+ *   across a GOP, and look ahead one GOP when scrubbing backward.
  */
 import { readVideoTrack, type VideoSample, type VideoTrack } from './demux';
 
@@ -21,6 +21,8 @@ const READ_WINDOW_MOBILE = 2 * MB;
 /** Maximum samples in flight inside VideoDecoder before awaiting dequeue. */
 const QUEUE_LIMIT_DESKTOP = 12;
 const QUEUE_LIMIT_MOBILE = 4;
+/** Watchdog timeout if a hardware decoder stops draining its output pool. */
+const DEQUEUE_TIMEOUT_MS = 2000;
 /** Maximum runtime decoder errors before falling back to native `<video>` seeking. */
 const MAX_DECODER_FAILURES = 3;
 /** Idle delay before refining a fast-scrub neighbor frame to the exact target frame. */
@@ -74,13 +76,15 @@ export function isLowMemoryDevice(device?: {
 
 /**
  * Maximum simultaneously held `VideoFrame`s in the active playhead ring.
- * Bounded by both frame count and estimated NV12 GPU surface memory so Safari/WebKit
- * and iOS never approach their hardware surface pool limits.
+ * Bounded by both frame count and estimated NV12 GPU surface memory so desktop 4K
+ * stays within ~192 MB and mobile/iOS stays within ~24 MB.
  */
 export function ringCapacity(codedWidth: number, codedHeight: number, lowMemory: boolean): number {
-	if (!lowMemory) return 24;
 	const frameBytes = Math.max(1, codedWidth * codedHeight * 1.5);
-	return Math.max(4, Math.min(8, Math.floor((24 * MB) / frameBytes)));
+	const budgetBytes = (lowMemory ? 24 : 192) * MB;
+	const maxFrames = lowMemory ? 8 : 24;
+	const minFrames = lowMemory ? 4 : 12;
+	return Math.max(minFrames, Math.min(maxFrames, Math.floor(budgetBytes / frameBytes)));
 }
 
 /** NALU length-prefix size in bytes from an `avcC` or `hvcC` configuration record. */
@@ -95,19 +99,35 @@ export function nalLengthSize(codec: string, description: Uint8Array): number {
 }
 
 /**
+ * Number of HEVC temporal layers from `hvcC` byte 21 (ISO/IEC 14496-15 §8.3.3.1.2).
+ * Returns 0 if unspecified/unknown, or 1 for non-HEVC codecs.
+ */
+export function hevcTemporalLayers(codec: string, description: Uint8Array): number {
+	if (!(codec.startsWith('hvc') || codec.startsWith('hev'))) return 1;
+	if (description.length < 22) return 0;
+	return (description[21] >> 3) & 0x07;
+}
+
+/**
  * True when every VCL NALU in a compressed H.264/HEVC sample is strictly non-reference
- * (never referenced by any other frame in the GOP). Skipping these samples when chasing
- * past them cuts long-GOP seek decode work by up to 2x with zero decode corruption.
+ * across the entire bitstream (never referenced by any other frame in the GOP).
+ *
+ * For HEVC (ITU-T H.265 §7.4.2.2), a `_N` picture type only guarantees no same-layer
+ * picture references it; higher temporal layers may still reference it. Therefore HEVC
+ * samples are only skippable when `numTemporalLayers >= 1` and the NALU sits on the
+ * highest temporal layer (`nuh_temporal_id_plus1 >= numTemporalLayers`).
  */
 export function isNonReferenceSample(
 	codec: string,
 	lengthSize: number,
-	bytes: Uint8Array
+	bytes: Uint8Array,
+	numTemporalLayers = 1
 ): boolean {
 	const isAvc = codec.startsWith('avc');
 	const isHevc = codec.startsWith('hvc') || codec.startsWith('hev');
 	if (!isAvc && !isHevc) return false;
 	if (lengthSize < 1 || lengthSize > 4) return false;
+	if (isHevc && numTemporalLayers < 1) return false;
 
 	let offset = 0;
 	let sawVcl = false;
@@ -127,12 +147,16 @@ export function isNonReferenceSample(
 				if (nri !== 0) return false;
 			}
 		} else {
+			if (len < 2) return false;
 			const nalType = (b0 >> 1) & 0x3f;
 			if (nalType <= 31) {
 				sawVcl = true;
 				// ITU-T H.265 Table 7-1 strictly non-reference VCL picture types:
 				// 0=TRAIL_N, 2=TSA_N, 4=STSA_N, 6=RADL_N, 8=RASL_N.
 				if (nalType > 8 || (nalType & 1) === 1) return false;
+				// Must sit on the highest temporal layer so no higher layer can reference it.
+				const temporalIdPlus1 = bytes[offset + 1] & 0x07;
+				if (temporalIdPlus1 < numTemporalLayers) return false;
 			}
 		}
 		offset += len;
@@ -269,22 +293,31 @@ export function shouldKeepDecoded(
 	return (frame - gopMin) % stride === 0;
 }
 
-function waitForQueue(decoder: VideoDecoder, limit: number): Promise<void> {
+/**
+ * Waits until `decoder.decodeQueueSize <= limit`, returning false on watchdog timeout
+ * so a stalled hardware output pool cannot wedge the decoder permanently.
+ */
+function waitForQueue(decoder: VideoDecoder, limit: number): Promise<boolean> {
 	if (decoder.state !== 'configured' || decoder.decodeQueueSize <= limit) {
-		return Promise.resolve();
+		return Promise.resolve(true);
 	}
 	return new Promise((resolve) => {
+		const finish = (ok: boolean) => {
+			clearTimeout(timer);
+			decoder.removeEventListener('dequeue', onDequeue);
+			resolve(ok);
+		};
 		const onDequeue = () => {
 			if (decoder.state !== 'configured' || decoder.decodeQueueSize <= limit) {
-				decoder.removeEventListener('dequeue', onDequeue);
-				resolve();
+				finish(true);
 			}
 		};
+		const timer = setTimeout(() => finish(false), DEQUEUE_TIMEOUT_MS);
 		decoder.addEventListener('dequeue', onDequeue);
 	});
 }
 
-function waitForIdle(decoder: VideoDecoder): Promise<void> {
+function waitForIdle(decoder: VideoDecoder): Promise<boolean> {
 	return waitForQueue(decoder, 0);
 }
 
@@ -292,10 +325,14 @@ function waitForIdle(decoder: VideoDecoder): Promise<void> {
  * Single-slot sliding byte reader over `Blob`. Reads a contiguous chunk around the
  * requested byte range so decoding a GOP makes at most one `Blob.slice()` I/O call,
  * and subsequent samples in the window are read synchronously with zero microtask overhead.
+ *
+ * Uses a monotonic version counter so a concurrent `clear()` or superseded async read
+ * can never commit mismatched `(start, bytes)` state.
  */
-class ByteWindow {
+export class ByteWindow {
 	private start = 0;
 	private bytes = new Uint8Array(0);
+	private version = 0;
 
 	constructor(
 		private file: Blob,
@@ -304,6 +341,7 @@ class ByteWindow {
 
 	/** Synchronous slice when already buffered; null on window miss. */
 	peek(offset: number, size: number): Uint8Array | null {
+		if (size <= 0 || offset < 0) return null;
 		const end = offset + size;
 		if (offset >= this.start && end <= this.start + this.bytes.length) {
 			return this.bytes.subarray(offset - this.start, end - this.start);
@@ -311,24 +349,31 @@ class ByteWindow {
 		return null;
 	}
 
-	async ensureRange(minOffset: number, maxEnd: number, biasBackward: boolean): Promise<void> {
-		if (minOffset >= this.start && maxEnd <= this.start + this.bytes.length) return;
+	async ensureRange(minOffset: number, maxEnd: number, biasBackward: boolean): Promise<boolean> {
+		if (minOffset < 0 || maxEnd > this.file.size || maxEnd < minOffset) return false;
+		if (minOffset >= this.start && maxEnd <= this.start + this.bytes.length) return true;
 		const span = Math.max(maxEnd - minOffset, this.windowBytes);
 		let winStart = biasBackward ? Math.max(0, maxEnd - span) : minOffset;
 		const winEnd = Math.min(this.file.size, Math.max(maxEnd, winStart + span));
 		winStart = Math.max(0, Math.min(minOffset, winEnd - span));
+		const readVersion = ++this.version;
+		const buf = new Uint8Array(await this.file.slice(winStart, winEnd).arrayBuffer());
+		// Discard if `clear()` or a newer read superseded this one while awaiting I/O.
+		if (this.version !== readVersion) return false;
 		this.start = winStart;
-		this.bytes = new Uint8Array(await this.file.slice(winStart, winEnd).arrayBuffer());
+		this.bytes = buf;
+		return true;
 	}
 
-	async slice(offset: number, size: number, biasBackward: boolean): Promise<Uint8Array> {
+	async slice(offset: number, size: number, biasBackward: boolean): Promise<Uint8Array | null> {
 		const cached = this.peek(offset, size);
 		if (cached) return cached;
-		await this.ensureRange(offset, offset + size, biasBackward);
-		return this.bytes.subarray(offset - this.start, offset + size - this.start);
+		const ok = await this.ensureRange(offset, offset + size, biasBackward);
+		return ok ? this.peek(offset, size) : null;
 	}
 
 	clear() {
+		this.version += 1;
 		this.start = 0;
 		this.bytes = new Uint8Array(0);
 	}
@@ -344,6 +389,7 @@ export class FrameDecoder {
 	private configs: VideoDecoderConfig[] = [];
 	private configIndex = 0;
 	private naluLenSize = 4;
+	private temporalLayers = 1;
 	private decoder: VideoDecoder | null = null;
 	private reader: ByteWindow;
 	private lowMemory: boolean;
@@ -369,6 +415,7 @@ export class FrameDecoder {
 
 	/** Job orchestration. */
 	private generation = 0;
+	private activeJobGen = -1;
 	private jobActive = false;
 	private jobStartGop = -1;
 	private jobGop = -1;
@@ -446,6 +493,7 @@ export class FrameDecoder {
 			this.configs = supported;
 			this.configIndex = 0;
 			this.naluLenSize = nalLengthSize(track.codec, track.description);
+			this.temporalLayers = hevcTemporalLayers(track.codec, track.description);
 			this.frameCount = track.frameCount;
 			this.rotation = track.rotation;
 			this.capacity = ringCapacity(track.codedWidth, track.codedHeight, this.lowMemory);
@@ -494,6 +542,7 @@ export class FrameDecoder {
 		}
 		if (this.target !== null && !this.ring.has(this.target)) {
 			this.generation += 1;
+			this.activeJobGen = -1;
 			this.jobActive = false;
 			this.scheduleDecode(this.target, false);
 		}
@@ -556,6 +605,17 @@ export class FrameDecoder {
 		}
 		this.inDecoder.delete(frame);
 
+		// Never refill the ring with late decoder outputs after cancel() / releaseFrames()
+		// (e.g. once playback starts or the tab is backgrounded).
+		if (this.target === null && (!this.jobActive || !this.jobIsLookahead)) {
+			image.close();
+			return;
+		}
+		if (this.jobActive && this.activeJobGen !== this.generation) {
+			image.close();
+			return;
+		}
+
 		const frameGop = this.index.frameToGop[frame];
 		if (
 			this.jobActive &&
@@ -593,9 +653,6 @@ export class FrameDecoder {
 		);
 		if (keep) {
 			this.storeFrame(frame, image);
-			// Draw progressive in-GOP frames while decoding during fast scrubs OR large
-			// cross-GOP jumps (never during single-frame stepping, where VideoViewer's
-			// offTarget guard also enforces strictly closer frames only).
 			if (
 				!this.jobIsLookahead &&
 				target !== null &&
@@ -627,8 +684,6 @@ export class FrameDecoder {
 			this.direction = clamped > this.lastRequested ? 1 : -1;
 			const dt = now - this.lastRequestAt;
 			const delta = Math.abs(clamped - this.lastRequested);
-			// Treat closely spaced multi-frame jumps as fast scrubbing; single steps
-			// or spaced seeks always decode exact contiguous frames.
 			this.velocity = dt < 120 ? delta : 1;
 		} else if (now - this.lastRequestAt >= 120) {
 			this.velocity = 1;
@@ -716,8 +771,6 @@ export class FrameDecoder {
 		if (gopId < 0) return;
 
 		if (this.direction > 0) {
-			// Forward stepping: sequentially decode 1 frame ahead inside the current GOP
-			// while idle, so the next Right Arrow hits in <0.1 ms.
 			const nextFrame = anchorFrame + 1;
 			if (
 				nextFrame < this.track.frameCount &&
@@ -732,8 +785,6 @@ export class FrameDecoder {
 			return;
 		}
 
-		// Backward scrubbing/stepping: prepare the preceding window or previous GOP
-		// while the decoder is idle.
 		if (this.velocity > 2 && gopId > 0) {
 			const prevGop = this.index.gops[gopId - 1];
 			if (!this.gopHasRingFrame(prevGop)) {
@@ -778,6 +829,7 @@ export class FrameDecoder {
 		const startGopId = isLeading ? targetGopId - 1 : targetGopId;
 		const startGop = index.gops[startGopId];
 
+		this.activeJobGen = gen;
 		this.jobActive = true;
 		this.jobStartGop = startGopId;
 		this.jobGop = targetGopId;
@@ -802,18 +854,15 @@ export class FrameDecoder {
 				((this.streamGop === targetGopId || this.streamGop === startGopId) &&
 					this.streamNextSample >= startGop.start &&
 					this.streamNextSample <= targetSample);
-			// True when we random-access directly at `gop.start` without the preceding GOP
-			// in the DPB: any HEVC open-GOP RASL leading samples (`frame < gop.keyFrame`)
-			// immediately after the CRA keyframe MUST be skipped so the decoder never
-			// errors on missing previous-GOP references.
+			// Which GOP we random-accessed without its preceding GOP in the DPB: any
+			// HEVC open-GOP RASL leading samples inside that GOP (`frame < keyFrame`)
+			// must be skipped so the decoder never errors on missing earlier references.
 			let randomAccessGop = -1;
 
 			let startSample: number;
 			if (canContinue) {
 				startSample = this.streamNextSample;
 			} else {
-				// Always reset the DPB when jumping backward or across non-consecutive GOPs
-				// so stale DPB references never collide with an open-GOP CRA keyframe.
 				const consecutiveForward =
 					!isLeading &&
 					this.streamGop === targetGopId - 1 &&
@@ -827,8 +876,8 @@ export class FrameDecoder {
 				startSample = startGop.start;
 				this.streamGop = startGopId;
 				this.streamNextSample = startSample;
-				if (!consecutiveForward && !isLeading) {
-					randomAccessGop = targetGopId;
+				if (!consecutiveForward) {
+					randomAccessGop = startGopId;
 				}
 			}
 
@@ -842,8 +891,8 @@ export class FrameDecoder {
 				firstSample.offset + firstSample.size,
 				lastSample.offset + lastSample.size
 			);
-			await this.reader.ensureRange(minOff, maxEnd, biasBackward);
-			if (this.disposed || this.generation !== gen || decoder.state !== 'configured') {
+			const buffered = await this.reader.ensureRange(minOff, maxEnd, biasBackward);
+			if (!buffered || this.disposed || this.generation !== gen || decoder.state !== 'configured') {
 				return;
 			}
 
@@ -853,30 +902,36 @@ export class FrameDecoder {
 				if (decoder.state !== 'configured') break;
 
 				if (decoder.decodeQueueSize > this.queueLimit) {
-					await waitForQueue(decoder, this.queueLimit);
+					const drained = await waitForQueue(decoder, this.queueLimit);
 					if (this.disposed || this.generation !== gen || decoder.state !== 'configured') {
 						break;
+					}
+					if (!drained) {
+						this.handleDecoderError();
+						return;
 					}
 				}
 
 				const sample = track.samples[i];
-				// Skip undecodable open-GOP leading (RASL) frames after a random-access CRA.
-				if (
-					randomAccessGop === targetGopId &&
-					!sample.key &&
-					gop.keyFrame >= 0 &&
-					sample.frame >= 0 &&
-					sample.frame < gop.keyFrame
-				) {
-					i += 1;
-					this.streamNextSample = i;
-					continue;
+				// Skip undecodable open-GOP leading (RASL) frames in the GOP we random-accessed.
+				if (randomAccessGop >= 0 && !sample.key && sample.frame >= 0) {
+					const raGop = index.gops[randomAccessGop];
+					if (
+						i >= raGop.start &&
+						i < raGop.end &&
+						raGop.keyFrame >= 0 &&
+						sample.frame < raGop.keyFrame
+					) {
+						i += 1;
+						this.streamNextSample = i;
+						continue;
+					}
 				}
 
 				let data = this.reader.peek(sample.offset, sample.size);
 				if (!data) {
-					data = await this.reader.slice(sample.offset, sample.size, biasBackward);
-					if (this.disposed || this.generation !== gen || decoder.state !== 'configured') {
+					data = await this.reader.slice(sample.offset, sample.size, false);
+					if (!data || this.disposed || this.generation !== gen || decoder.state !== 'configured') {
 						break;
 					}
 				}
@@ -891,7 +946,10 @@ export class FrameDecoder {
 					i < this.jobTargetSample &&
 					(this.jobFast || beforeContiguousWindow);
 
-				if (skipCandidate && isNonReferenceSample(track.codec, this.naluLenSize, data)) {
+				if (
+					skipCandidate &&
+					isNonReferenceSample(track.codec, this.naluLenSize, data, this.temporalLayers)
+				) {
 					i += 1;
 					this.streamNextSample = i;
 					continue;
@@ -912,7 +970,7 @@ export class FrameDecoder {
 
 			// If we finished feeding up to stopSample and still haven't seen the target frame
 			// (e.g. near the end of a GOP with B-frame reordering), feed trailing samples or
-			// flush so the decoder emits it immediately.
+			// next GOP keyframe / flush so the decoder emits it immediately.
 			if (
 				!this.disposed &&
 				this.generation === gen &&
@@ -921,7 +979,11 @@ export class FrameDecoder {
 			) {
 				const wanted = isLookahead ? frame : this.target;
 				if (wanted !== null && !this.ring.has(wanted)) {
-					await waitForIdle(decoder);
+					const drained = await waitForIdle(decoder);
+					if (!drained && this.generation === gen) {
+						this.handleDecoderError();
+						return;
+					}
 				}
 				if (
 					!this.disposed &&
@@ -938,14 +1000,19 @@ export class FrameDecoder {
 						!this.ring.has(wanted)
 					) {
 						if (decoder.decodeQueueSize > this.queueLimit) {
-							await waitForQueue(decoder, this.queueLimit);
+							const drained = await waitForQueue(decoder, this.queueLimit);
 							if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+							if (!drained) {
+								this.handleDecoderError();
+								return;
+							}
 						}
 						const sample = track.samples[i];
 						const data =
 							this.reader.peek(sample.offset, sample.size) ??
-							(await this.reader.slice(sample.offset, sample.size, biasBackward));
-						if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+							(await this.reader.slice(sample.offset, sample.size, false));
+						if (!data || this.disposed || this.generation !== gen || decoder.state !== 'configured')
+							break;
 						if (sample.frame >= 0) this.inDecoder.add(sample.frame);
 						decoder.decode(
 							new EncodedVideoChunk({
@@ -973,14 +1040,17 @@ export class FrameDecoder {
 						!this.ring.has(wanted)
 					) {
 						if (targetGopId + 1 < index.gops.length) {
-							// Feed the next GOP's keyframe (and any leading frames) to push out
-							// trailing B-frames without flushing/wiping the hardware DPB.
 							const nextGop = index.gops[targetGopId + 1];
 							const keySample = track.samples[nextGop.start];
 							const keyData =
 								this.reader.peek(keySample.offset, keySample.size) ??
 								(await this.reader.slice(keySample.offset, keySample.size, false));
-							if (!this.disposed && this.generation === gen && decoder.state === 'configured') {
+							if (
+								keyData &&
+								!this.disposed &&
+								this.generation === gen &&
+								decoder.state === 'configured'
+							) {
 								if (keySample.frame >= 0) this.inDecoder.add(keySample.frame);
 								decoder.decode(
 									new EncodedVideoChunk({
@@ -1013,16 +1083,21 @@ export class FrameDecoder {
 				this.handleDecoderError();
 			}
 		} finally {
-			this.jobActive = false;
-			if (!this.disposed) {
-				if (this.pendingDecode && this.target !== null && !this.ring.has(this.target)) {
-					this.pendingDecode = false;
-					const nextFrame = this.target;
-					const nextFast = this.velocity > 2;
-					const nextGen = this.generation;
-					void this.runJob(nextFrame, nextFast, false, nextGen);
-				} else if (!isLookahead && this.target !== null && this.ring.has(this.target)) {
-					this.maybeLookahead(this.target);
+			// Only the currently active job may clear `jobActive` (an older job interrupted
+			// by error recovery must not clobber the replacement job's state).
+			if (this.activeJobGen === gen) {
+				this.jobActive = false;
+				this.activeJobGen = -1;
+				if (!this.disposed) {
+					if (this.pendingDecode && this.target !== null && !this.ring.has(this.target)) {
+						this.pendingDecode = false;
+						const nextFrame = this.target;
+						const nextFast = this.velocity > 2;
+						const nextGen = this.generation;
+						void this.runJob(nextFrame, nextFast, false, nextGen);
+					} else if (!isLookahead && this.target !== null && this.ring.has(this.target)) {
+						this.maybeLookahead(this.target);
+					}
 				}
 			}
 		}

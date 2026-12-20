@@ -350,13 +350,12 @@ struct FrameCheck {
 			fwdSweep.append(await timed("") { _ = await decoder.decode(k) })
 		}
 		report("on-demand sweep (fwd)", fwdSweep)
-		var backStep: [Double] = []
-		let mid = last / 2
-		_ = await decoder.decode(mid)
-		for k in stride(from: mid - 1, through: max(0, mid - 40), by: -1) {
-			backStep.append(await timed("") { _ = await decoder.decode(k) })
+		decoder.releaseFrames()
+		var backSweep: [Double] = []
+		for k in stride(from: last, through: 0, by: -max(1, last / 40)) {
+			backSweep.append(await timed("") { _ = await decoder.decode(k) })
 		}
-		report("on-demand step (back)", backStep)
+		report("on-demand sweep (back)", backSweep)
 		var randDecode: [Double] = []
 		for _ in 0..<20 {
 			let target = Int.random(in: 0...last)
