@@ -95,6 +95,7 @@ struct TimelineView: View {
 						if case .pin(let mark, let moved) = drag {
 							if moved, let f = dragFrame { workspace.move(mark, toFrame: f) } else if !moved { workspace.seek(to: mark) }
 						}
+						workspace.player.endScrub()
 						drag = nil
 						dragFrame = nil
 					}

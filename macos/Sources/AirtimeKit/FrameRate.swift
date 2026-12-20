@@ -218,6 +218,23 @@ extension VideoTiming {
 		return result
 	}
 
+	/// Media ticks of the frames that play, in presentation order (matching `presentedFrames`).
+	public static func presentedFrameTicks(_ tables: SampleTables) -> [Double] {
+		let composition = compositionTimes(tables).sorted()
+		if tables.elst.isEmpty { return composition }
+		var ticks: [Double] = []
+		for edit in tables.elst {
+			let seconds = edit.segmentDuration / tables.movieTimescale
+			if edit.mediaTime >= 0 && edit.mediaRate != 0 {
+				let end = edit.segmentDuration > 0 ? edit.mediaTime + seconds * tables.timescale : .infinity
+				for tick in composition where tick >= edit.mediaTime && tick < end {
+					ticks.append(tick)
+				}
+			}
+		}
+		return ticks
+	}
+
 	/// The frames that play, in order, with the gap a partial-frame edit removes.
 	public static func presentedFrames(_ tables: SampleTables) -> (times: [Double], editGap: Double) {
 		let composition = compositionTimes(tables).sorted()

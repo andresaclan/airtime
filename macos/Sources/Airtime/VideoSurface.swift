@@ -19,7 +19,7 @@ struct VideoSurface: NSViewRepresentable {
 	func updateNSView(_ view: SurfaceView, context: Context) {
 		if view.playerLayer.player !== player.player { view.playerLayer.player = player.player }
 		view.onZoom = { zoom = $0 }
-		view.setPreview(player.preview)
+		view.setPreview(player.previewFrame)
 		if abs(view.zoom - zoom) > 0.001 { view.setZoom(zoom, around: nil) }
 	}
 }
@@ -28,6 +28,7 @@ final class SurfaceView: NSView {
 	let playerLayer = AVPlayerLayer()
 	private let previewLayer = CALayer()
 	private let content = CALayer()
+	private var previewTransform = CGAffineTransform.identity
 	private(set) var zoom: CGFloat = 1
 	private var pan = CGPoint.zero
 	private var dragStart: (point: CGPoint, pan: CGPoint)?
@@ -41,7 +42,7 @@ final class SurfaceView: NSView {
 		layer?.backgroundColor = NSColor(white: 0.025, alpha: 1).cgColor
 		layer?.masksToBounds = true
 		playerLayer.videoGravity = .resizeAspect
-		previewLayer.contentsGravity = .resizeAspect
+		previewLayer.contentsGravity = .resize
 		previewLayer.isHidden = true
 		previewLayer.magnificationFilter = .linear
 		content.addSublayer(playerLayer)
@@ -60,18 +61,38 @@ final class SurfaceView: NSView {
 		CATransaction.setDisableActions(true)
 		content.frame = bounds
 		playerLayer.frame = content.bounds
-		previewLayer.frame = playerLayer.videoRect.isEmpty ? content.bounds : playerLayer.videoRect
+		layoutPreviewLayer()
 		applyTransform()
 		CATransaction.commit()
 	}
 
-	func setPreview(_ image: CGImage?) {
+	func setPreview(_ frame: PreviewFrame?) {
 		CATransaction.begin()
 		CATransaction.setDisableActions(true)
-		previewLayer.contents = image
-		previewLayer.isHidden = image == nil
-		if !playerLayer.videoRect.isEmpty { previewLayer.frame = playerLayer.videoRect }
+		if let frame, let surface = frame.ioSurface {
+			previewTransform = frame.transform
+			previewLayer.contents = surface
+			previewLayer.isHidden = false
+			layoutPreviewLayer()
+		} else {
+			previewLayer.contents = nil
+			previewLayer.isHidden = true
+		}
 		CATransaction.commit()
+	}
+
+	private func layoutPreviewLayer() {
+		let rect = playerLayer.videoRect.isEmpty ? content.bounds : playerLayer.videoRect
+		let t = previewTransform
+		// CALayer coordinates are y-up, while AVAssetTrack.preferredTransform is y-down.
+		let layerTransform = CGAffineTransform(a: t.a, b: -t.b, c: -t.c, d: t.d, tx: 0, ty: 0)
+		let quarterTurn = abs(t.b) > 0.5 || abs(t.c) > 0.5
+		previewLayer.setAffineTransform(layerTransform)
+		previewLayer.bounds = CGRect(
+			origin: .zero,
+			size: quarterTurn ? CGSize(width: rect.height, height: rect.width) : rect.size
+		)
+		previewLayer.position = CGPoint(x: rect.midX, y: rect.midY)
 	}
 
 	func setZoom(_ value: CGFloat, around point: CGPoint?) {

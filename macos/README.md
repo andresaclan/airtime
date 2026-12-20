@@ -39,14 +39,15 @@ Each paused frame comes from an exact seek (zero tolerance either side) to the m
 Some moves use something faster than an exact seek:
 
 - **Stepping back** uses AVFoundation's own frame stepping, which keeps recently decoded frames. On long-GOP footage this takes about 1.4 ms, where decoding from the previous keyframe takes 60–90 ms.
-- **Timeline drags and jumps** show a cached preview of the target frame while the exact seek catches up. The cache holds every frame as a small JPEG, built in the background in one AVAssetReader pass. Each preview decodes in under 1 ms.
+- **Timeline drags** decode frames on demand directly from the file with VideoToolbox (`FrameDecoder`) and display their hardware `IOSurface` zero-copy over `AVPlayerLayer` while `AVPlayer` settles. There is no background scrub cache or JPEG transcode: forward sweeps stream sequentially through the open session, backward drags skip non-reference B-frames and keep a tiny active-playhead `CVPixelBuffer` ring (cleared immediately on playback or close).
 
-Measured with `frame-check --bench`:
+Measured with `frame-check --bench` (Apple M1 Max, 0 s build):
 
-| File                | Step forward | Step back | Drag preview | Preview cache                |
-| ------------------- | ------------ | --------- | ------------ | ---------------------------- |
-| 1080p HEVC, 240 fps | 3.9 ms       | 1.4 ms    | 0.4 ms       | 1,200 frames in 3.1 s, 28 MB |
-| 4K HEVC, 60 fps     | 7.0 ms       | 1.5 ms    | 0.6 ms       | 300 frames in 1.8 s, 7 MB    |
+| File                 | Step forward | Step back | On-demand sweep (fwd) | On-demand step (back) |
+| -------------------- | ------------ | --------- | --------------------- | --------------------- |
+| 1080p H.264, 60 fps  | 4.5 ms       | 0.2 ms    | 3.5 ms                | 0.0 ms                |
+| 1080p H.264, 240 fps | 4.3 ms       | 0.2 ms    | 5.7 ms                | 0.0 ms                |
+| 4K HEVC, 60 fps      | 1.3 ms       | 0.4 ms    | 8.7 ms                | 0.0 ms                |
 
 The first backward step after moving forward is slower (about 70–130 ms), because AVFoundation has to build up its cache of recent frames.
 
@@ -66,7 +67,7 @@ swift run -c release frame-check --bench clip.mov
 
   After changing frame, mark or export logic in `src/lib`, run `bun macos/scripts/golden.ts` from the repo root and commit the result; `git diff --exit-code macos/Tests/AirtimeKitTests/golden.json` should then be clean.
 
-- **`frame-check`** is the native counterpart of `tests/frame-stepping`. It drives the player through every barcode fixture: walking every frame forward and back, held-key bursts, random jumps, a drag, pause-then-step, and reopening a file. After each move it reads back the picture AVFoundation decoded and compares its barcode with ffmpeg's. It also checks the playhead sits inside the right frame, that nothing older flashes back, and that every cached scrub preview is the frame it's filed under.
+- **`frame-check`** is the native counterpart of `tests/frame-stepping`. It drives the player through every barcode fixture: walking every frame forward and back, held-key bursts, random jumps, a drag, pause-then-step, and reopening a file. After each move it reads back the picture AVFoundation decoded and compares its barcode with ffmpeg's. It also checks the playhead sits inside the right frame, that nothing older flashes back, and that every frame decoded on demand by `FrameDecoder` matches its barcode.
 
 ### Looking at the UI without taking focus
 
@@ -99,7 +100,7 @@ AIRTIME_SCRIPT=steps.txt AIRTIME_DATA_DIR=/tmp/airtime-data macos/build/Airtime.
 
 ```text
 Sources/AirtimeKit/     frame math, marks, guide, sessions, export/import, trends, store (no UI)
-Sources/AirtimePlayer/  VideoPlayer (AVFoundation) and the scrub preview cache
+Sources/AirtimePlayer/  VideoPlayer (AVFoundation) and on-demand VideoToolbox FrameDecoder
 Sources/Airtime/        the SwiftUI app
 Sources/frame-check/    decoded-frame oracle and benchmark
 Tests/AirtimeKitTests/  golden comparisons with the web app, store round trips

@@ -2,7 +2,6 @@ import AVFoundation
 import AirtimeKit
 import AirtimePlayer
 import CoreVideo
-import ImageIO
 import Foundation
 
 /// Decoded-frame oracle for the desktop player, the native counterpart of
@@ -238,20 +237,27 @@ final class Checker {
 			player.step(1)
 			try await expect(paused + 1, "step after pause")
 		}
-		// Every cached preview is the frame it's filed under.
-		let cache = player.scrubCache!
-		let deadline = Date().addingTimeInterval(10)
-		while !cache.isComplete, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-		guard cache.builtCount == fixture.ids.count else {
-			throw Failure(description: "\(fixture.file): preview cache built \(cache.builtCount) of \(fixture.ids.count) frames")
-		}
+		// Every frame decoded on demand by FrameDecoder (forward AND backward) shows its exact barcode.
+		let decoder = player.frameDecoder!
+		decoder.releaseFrames()
 		for k in 0...last {
-			let data = cache.jpeg(k)!
-			let source = CGImageSourceCreateWithData(data as CFData, nil)!
-			let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+			guard let frame = await decoder.decode(k), let image = frame.cgImage() else {
+				throw Failure(description: "\(fixture.file): on-demand decoder returned nil for frame \(k)")
+			}
 			let id = barcode(of: image)
 			guard id == fixture.ids[k] else {
-				throw Failure(description: "\(fixture.file): preview of frame \(k) shows barcode \(id), expected \(fixture.ids[k])")
+				throw Failure(description: "\(fixture.file): on-demand decode of frame \(k) shows barcode \(id), expected \(fixture.ids[k])")
+			}
+		}
+		// Also verify backward / random-access on-demand decode from a cold ring.
+		decoder.releaseFrames()
+		for k in stride(from: last, through: 0, by: -max(1, last / 7)) {
+			guard let frame = await decoder.decode(k), let image = frame.cgImage() else {
+				throw Failure(description: "\(fixture.file): backward on-demand decode returned nil for frame \(k)")
+			}
+			let id = barcode(of: image)
+			guard id == fixture.ids[k] else {
+				throw Failure(description: "\(fixture.file): backward on-demand decode of frame \(k) shows barcode \(id), expected \(fixture.ids[k])")
 			}
 		}
 		// Replacing the file within one player.
@@ -336,19 +342,28 @@ struct FrameCheck {
 			sorted[sorted.count / 2], sorted[Int(Double(sorted.count) * 0.9)], sorted.last!))
 	}
 	print("\(url.lastPathComponent): \(Int(info.displaySize.width))x\(Int(info.displaySize.height)) \(info.timing.fps) fps, \(last + 1) frames")
-	let buildStart = Date()
-	if let cache = player.scrubCache {
-		while !cache.isComplete, Date().timeIntervalSince(buildStart) < 120 { try? await Task.sleep(for: .milliseconds(20)) }
-		let bytes = (0...last).reduce(0) { $0 + (cache.jpeg($1)?.count ?? 0) }
-		print(String(format: "preview cache: %d of %d frames in %.1f s, %.1f MB", cache.builtCount, last + 1, Date().timeIntervalSince(buildStart), Double(bytes) / 1_048_576))
-		var decode: [Double] = []
-		for k in stride(from: 0, to: last, by: max(1, last / 50)) {
-			let start = Date()
-			if let data = cache.jpeg(k), let source = CGImageSourceCreateWithData(data as CFData, nil),
-				let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) { _ = image.width }
-			decode.append(Date().timeIntervalSince(start) * 1000)
+	if let decoder = player.frameDecoder {
+		print("preview cache: none (on-demand VideoToolbox, 0.0 s build)")
+		decoder.releaseFrames()
+		var fwdSweep: [Double] = []
+		for k in stride(from: 0, to: last, by: max(1, last / 80)) {
+			fwdSweep.append(await timed("") { _ = await decoder.decode(k) })
 		}
-		report("preview decode (drag)", decode)
+		report("on-demand sweep (fwd)", fwdSweep)
+		var backStep: [Double] = []
+		let mid = last / 2
+		_ = await decoder.decode(mid)
+		for k in stride(from: mid - 1, through: max(0, mid - 40), by: -1) {
+			backStep.append(await timed("") { _ = await decoder.decode(k) })
+		}
+		report("on-demand step (back)", backStep)
+		var randDecode: [Double] = []
+		for _ in 0..<20 {
+			let target = Int.random(in: 0...last)
+			randDecode.append(await timed("") { _ = await decoder.decode(target) })
+		}
+		report("on-demand random jump", randDecode)
+		decoder.releaseFrames()
 	}
 	await player.seek(toFrame: last / 2)
 	var forward: [Double] = []
@@ -369,6 +384,7 @@ struct FrameCheck {
 				player.scrub(to: info.timing.startTime(ofFrame: start + k * 3))
 				try? await Task.sleep(for: .milliseconds(8))
 			}
+			player.endScrub()
 			await decoded()
 		} - 40 * 8)
 	}

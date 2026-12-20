@@ -2,7 +2,6 @@ import AVFoundation
 import AirtimeKit
 import CoreMedia
 import Foundation
-import ImageIO
 import Observation
 
 /// What opening a video found out about it.
@@ -69,11 +68,15 @@ public final class VideoPlayer {
 	public var volume: Float = 1 { didSet { player.volume = volume } }
 	public var isMuted = false { didSet { player.isMuted = isMuted } }
 
-	/// A small picture of the target frame, shown over the video while an exact seek to a far
-	/// frame decodes (timeline drags, jumps to marks). Nil once the real frame is on screen.
-	public private(set) var preview: CGImage?
-	public private(set) var scrubCache: ScrubCache?
+	/// Full-resolution hardware-decoded frame shown zero-copy over `AVPlayerLayer` during
+	/// drags and jumps while AVPlayer's exact seek settles. Nil once the real frame is on screen.
+	public private(set) var previewFrame: PreviewFrame?
+	/// Display-oriented CGImage of `previewFrame` (rendered on demand for diagnostics/tests).
+	public var preview: CGImage? { previewFrame?.cgImage() }
+	public private(set) var frameDecoder: FrameDecoder?
 	@ObservationIgnored private var previewClear: Task<Void, Never>?
+	@ObservationIgnored private var deferredScrubFrame: Int?
+	@ObservationIgnored private var deferredScrubTask: Task<Void, Never>?
 
 	/// Frame and time readback for the decoded-frame checker.
 	public private(set) var videoOutput: AVPlayerItemVideoOutput?
@@ -125,7 +128,9 @@ public final class VideoPlayer {
 		// The file's own sample tables, or no marking: Airtime won't guess frame times. That
 		// includes fragmented MP4s, where AVFoundation's seeks themselves were seen to show
 		// the wrong picture (frame-check --as on remuxed fixtures).
-		guard let parsed = VideoTiming.detect(url) else { throw OpenError.noFrameTimes(name) }
+		guard let moov = VideoTiming.readMoov(url), let parsed = VideoTiming.parse(moov: moov) else {
+			throw OpenError.noFrameTimes(name)
+		}
 		let timing = parsed.timing
 		let source = FrameRateSource.container
 		guard generation == self.generation else { throw CancellationError() }
@@ -145,7 +150,18 @@ public final class VideoPlayer {
 			fileSize: Double(values?.fileSize ?? 0), lastModified: values?.contentModificationDate ?? Date(),
 			creationDate: creationDate, mimeType: mimeType(url), hasAudio: hasAudio)
 		observe()
-		scrubCache = ScrubCache.build(url: url, timing: timing)
+		let displaySize = CGSize(width: abs(rect.width), height: abs(rect.height))
+		if let decoder = await FrameDecoder.open(url: url, track: track, moov: moov, transform: transform, displaySize: displaySize),
+			generation == self.generation
+		{
+			decoder.setOutputHandler { [weak self] decoded in
+				Task { @MainActor [weak self] in
+					self?.receivePreview(decoded, generation: generation)
+				}
+			}
+			frameDecoder = decoder
+		}
+		guard generation == self.generation else { throw CancellationError() }
 		let opened = info!
 		while item.status == .unknown, generation == self.generation { try await Task.sleep(for: .milliseconds(5)) }
 		guard generation == self.generation else { throw CancellationError() }
@@ -167,9 +183,13 @@ public final class VideoPlayer {
 		player.replaceCurrentItem(with: nil)
 		info = nil
 		videoOutput = nil
-		scrubCache?.cancel()
-		scrubCache = nil
-		preview = nil
+		deferredScrubTask?.cancel()
+		deferredScrubTask = nil
+		deferredScrubFrame = nil
+		frameDecoder?.close()
+		frameDecoder = nil
+		previewClear?.cancel()
+		previewFrame = nil
 		pendingFrame = nil
 		seekInFlight = false
 		isSeeking = false
@@ -186,6 +206,7 @@ public final class VideoPlayer {
 	/// is always one the athlete saw, even when more steps follow before the decoder catches
 	/// up. Registered at once, when the mark is asked for; `waitForStop` then waits for it.
 	public func addStop(_ target: Int) -> Int {
+		cancelDeferredScrub()
 		stopCount += 1
 		let token = stopCount
 		if info == nil {
@@ -254,6 +275,7 @@ public final class VideoPlayer {
 
 	public func play() {
 		guard info != nil, !isPlaying, !playPending else { return }
+		commitDeferredScrub()
 		playRequest += 1
 		let request = playRequest
 		playPending = true
@@ -269,8 +291,10 @@ public final class VideoPlayer {
 	}
 
 	private func startPlaying() {
+		cancelDeferredScrub()
 		previewClear?.cancel()
-		preview = nil
+		previewFrame = nil
+		frameDecoder?.releaseFrames()
 		isPlaying = true
 		player.rate = speed
 	}
@@ -305,6 +329,7 @@ public final class VideoPlayer {
 
 	public func step(_ count: Int) {
 		guard info != nil else { return }
+		cancelDeferredScrub()
 		if isPlaying {
 			isPlaying = false
 			player.pause()
@@ -317,12 +342,18 @@ public final class VideoPlayer {
 	/// Shows frame `target` exactly. Returns once it, or a later target, is presented.
 	public func seek(toFrame target: Int) async {
 		guard info != nil else { return }
+		cancelDeferredScrub()
 		if isPlaying {
 			isPlaying = false
 			player.pause()
 		}
 		frame = max(0, min(lastFrame, target))
-		showPreview(frame)
+		if abs(frame - presentedFrame) > maxStep || seekInFlight, frame != presentedFrame, stops.isEmpty,
+			let hit = frameDecoder?.cachedFrame(frame)
+		{
+			previewClear?.cancel()
+			previewFrame = hit
+		}
 		requestSeek(frame)
 		await settled()
 	}
@@ -334,27 +365,79 @@ public final class VideoPlayer {
 			isPlaying = false
 			player.pause()
 		}
-		frame = timing.clamp(timing.frame(at: time), duration: info.duration)
-		showPreview(frame)
-		requestSeek(frame)
+		let target = timing.clamp(timing.frame(at: time), duration: info.duration)
+		if target == frame && (presentedFrame == target || seekInFlight || deferredScrubFrame == target) {
+			return
+		}
+		frame = target
+		requestPreview(target)
+		if frameDecoder != nil {
+			scheduleDeferredScrub(target)
+		} else {
+			requestSeek(target)
+		}
 	}
 
-	/// Covers a far move's wait with the cached picture of its target.
-	private func showPreview(_ target: Int) {
-		guard abs(target - presentedFrame) > maxStep || seekInFlight, target != presentedFrame, stops.isEmpty,
-			let image = cachedImage(target)
-		else { return }
+	/// Commits any deferred scrub seek to AVPlayer immediately (called when a drag ends).
+	public func endScrub() {
+		commitDeferredScrub()
+	}
+
+	private func scheduleDeferredScrub(_ target: Int) {
+		deferredScrubFrame = target
+		deferredScrubTask?.cancel()
+		let generation = self.generation
+		deferredScrubTask = Task { @MainActor [weak self] in
+			try? await Task.sleep(for: .milliseconds(80))
+			guard !Task.isCancelled, let self, self.generation == generation else { return }
+			self.commitDeferredScrub()
+		}
+	}
+
+	private func cancelDeferredScrub() {
+		deferredScrubTask?.cancel()
+		deferredScrubTask = nil
+		deferredScrubFrame = nil
+	}
+
+	private func commitDeferredScrub() {
+		guard let target = deferredScrubFrame else { return }
+		cancelDeferredScrub()
+		frameDecoder?.cancelPending()
+		requestSeek(target)
+	}
+
+	/// Requests an instant hardware-decoded preview frame from `FrameDecoder`.
+	private func requestPreview(_ target: Int) {
+		guard let decoder = frameDecoder, stops.isEmpty else { return }
+		if target == presentedFrame, !seekInFlight, deferredScrubFrame == nil {
+			previewClear?.cancel()
+			previewFrame = nil
+			decoder.cancelPending()
+			return
+		}
+		let onScreenDist = previewFrame.map { abs($0.frame - target) }
+			?? (presentedFrame >= 0 ? abs(presentedFrame - target) : Int.max)
+		if let immediate = decoder.request(target, within: onScreenDist) {
+			guard abs(immediate.frame - target) <= onScreenDist else { return }
+			previewClear?.cancel()
+			previewFrame = immediate
+		}
+	}
+
+	private func receivePreview(_ decoded: PreviewFrame, generation: Int) {
+		guard generation == self.generation, !isPlaying, stops.isEmpty else { return }
+		if presentedFrame == frame, !seekInFlight, deferredScrubFrame == nil { return }
+		let onScreenDist = previewFrame.map { abs($0.frame - frame) }
+			?? (presentedFrame >= 0 ? abs(presentedFrame - frame) : Int.max)
+		guard abs(decoded.frame - frame) <= onScreenDist else { return }
 		previewClear?.cancel()
-		preview = image
-	}
-
-	private func cachedImage(_ frame: Int) -> CGImage? {
-		guard let data = scrubCache?.jpeg(frame), let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-		return CGImageSourceCreateImageAtIndex(source, 0, nil)
+		previewFrame = decoded
 	}
 
 	/// Resolves when no seek is in flight or pending.
 	public func settled() async {
+		commitDeferredScrub()
 		if !seekInFlight && pendingFrame == nil { return }
 		await withCheckedContinuation { seekWaiters.append($0) }
 	}
@@ -439,19 +522,22 @@ public final class VideoPlayer {
 			// Whatever covers the video shows the frame just presented, never another: a stop is
 			// a frame the athlete must see, and the final target's preview is held a moment
 			// (below) only as a picture of that same frame.
-			if preview != nil {
+			if previewFrame != nil {
 				previewClear?.cancel()
-				preview = cachedImage(target)
+				previewFrame = frameDecoder?.cachedFrame(target)
 			}
 			onPresent?(target)
 			resumeStops(target)
-			if target == frame, preview != nil {
+			if target == frame, previewFrame != nil, deferredScrubFrame == nil {
 				// The layer paints the sought frame on its next refresh or two; keep the
 				// preview up until then so nothing older flashes between them.
 				previewClear?.cancel()
 				previewClear = Task { @MainActor in
 					try? await Task.sleep(for: .milliseconds(34))
-					if !Task.isCancelled, self.presentedFrame == self.frame { self.preview = nil }
+					if !Task.isCancelled, self.presentedFrame == self.frame, self.deferredScrubFrame == nil {
+						self.previewFrame = nil
+						self.frameDecoder?.cancelPending()
+					}
 				}
 			}
 		}
@@ -463,9 +549,9 @@ public final class VideoPlayer {
 		if let stop = stops.first?.frame {
 			if pendingFrame == nil { pendingFrame = frame }
 			// A preview of a later target mustn't cover the stop while it's shown.
-			if preview != nil {
+			if previewFrame != nil {
 				previewClear?.cancel()
-				preview = cachedImage(stop)
+				previewFrame = frameDecoder?.cachedFrame(stop)
 			}
 			requestSeek(stop, allowStep: finished)
 			return
