@@ -76,7 +76,7 @@ try {
 
 ## Git and GitHub
 
-- T3 renames the branch after the first turn (for example from `t3/3edf88bc` to `t3/export-jump-types`), so don't derive it from the worktree's folder name. Push with `git push -u origin HEAD` and open PRs with `gh pr create --head "$(git branch --show-current)"`.
+- T3 renames the branch after the first turn (for example from `t3/3edf88bc` to `t3/export-jump-types`), so don't derive it from the worktree's folder name. Push with `git push -u origin HEAD`. Open PRs with T3's `pull_request_create` tool if you have it; otherwise use `gh pr create --head "$(git branch --show-current)"`.
 - Put screenshots in PR descriptions with `scripts/pr-assets.sh <name> <image>...`. It uploads them to the branch `pr-assets/<name>` and prints Markdown image links.
 - Bring branches up to date with merge commits titled "Merge main into <branch>".
 - Commit your work before ending a turn. Never share a checkout with another agent.
