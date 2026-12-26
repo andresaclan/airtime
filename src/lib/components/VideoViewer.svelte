@@ -8,7 +8,12 @@
 		type FrameTiming
 	} from '$lib/video/frames';
 	import { settledDisplayedFrame, trackPresentedFrames } from '$lib/video/presentedFrame';
-	import { mediaTime, mediaTimelineKnown, MEDIA_TIMELINE_EVENT } from '$lib/video/mediaTime';
+	import {
+		mediaTime,
+		mediaTimelineKnown,
+		MEDIA_TIMELINE_EVENT,
+		observeMediaTimeline
+	} from '$lib/video/mediaTime';
 	import { pictureBox } from '$lib/video/pictureBox';
 	import { FrameDecoder, type Rotation } from '$lib/video/frameDecoder';
 	import type { VideoTrack } from '$lib/video/demux';
@@ -293,11 +298,19 @@
 			handle = video.requestVideoFrameCallback(onFrame);
 			const timing = previewTiming();
 			if (!timing) return;
-			videoPresented = frameOfPresentedTime(mediaTime(video, metadata.mediaTime), timing);
+			observeMediaTimeline(video, metadata.mediaTime, timing);
+			const actual = mediaTime(video, metadata.mediaTime);
+			if (actual < (timing.frameTimes?.[0] ?? 0) - 1e-5) return;
+			videoPresented = frameOfPresentedTime(actual, timing);
 			if (!video.seeking) videoFrame = videoPresented;
 			if (previewFrame === null || previewTarget === null) return;
 			if (videoShows(previewTarget)) hidePreview();
-			else if (offTarget(videoPresented) <= offTarget(previewFrame)) previewFrame = null;
+			else if (
+				offTarget(videoPresented) < offTarget(previewFrame) ||
+				(!video.seeking && offTarget(videoPresented) === offTarget(previewFrame))
+			) {
+				previewFrame = null;
+			}
 		};
 		// A seek to the frame already on screen may present nothing new. Only then: WebKit
 		// can also land a seek without presenting its frame yet, and hiding the preview

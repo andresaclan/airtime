@@ -81,9 +81,9 @@
 	// doesn't take a tap per frame. A short press steps once, on click.
 	const HOLD_DELAY_MS = 350;
 	const HOLD_REPEAT_MS = 80;
-	// Longer than HOLD_REPEAT_MS (and typical OS key-repeat intervals) so native `<video>`
-	// stays deferred through the hold and commits once on release via `commitScrub`.
-	const HOLD_DEFER_MS = HOLD_REPEAT_MS * 2;
+	// Longer than typical OS key-repeat intervals so held keyboard stepping keeps native
+	// `<video>` deferred until key release (committed via `commitScrub`).
+	const KEY_REPEAT_DEFER_MS = 160;
 	let holdTimer: ReturnType<typeof setTimeout> | undefined;
 	let holdRepeat: ReturnType<typeof setInterval> | undefined;
 	// Set once a press has turned into a hold, so the click on release doesn't step again.
@@ -105,7 +105,7 @@
 	// Reads the element's target: the prop only catches up on the next timeupdate.
 	function repeatStep(direction: 1 | -1) {
 		if (videoElement && canStep(direction, targetTime(videoElement))) {
-			step(direction, true);
+			step(direction);
 		} else {
 			// The button is about to disable, so no click will follow to clear the hold.
 			stopHold();
@@ -116,7 +116,6 @@
 	function stopHold() {
 		clearTimeout(holdTimer);
 		clearInterval(holdRepeat);
-		if (heldDirection !== null && videoElement) commitScrub(videoElement);
 	}
 
 	// Clicks without a hold (a tap, the keyboard, assistive tech) step once. Keyboard
@@ -137,7 +136,7 @@
 	function repeatKeyStep(event: KeyboardEvent, direction: 1 | -1) {
 		event.preventDefault();
 		if (canStep(direction, videoElement ? targetTime(videoElement) : undefined)) {
-			if (event.repeat) keyScrubbing = true;
+			keyScrubbing = event.repeat;
 			step(direction, event.repeat);
 		}
 	}
@@ -151,7 +150,7 @@
 			videoElement,
 			newTime,
 			timing,
-			scrubbing ? { scrubbing: true, deferMs: HOLD_DEFER_MS } : undefined
+			scrubbing ? { scrubbing: true, deferMs: KEY_REPEAT_DEFER_MS } : undefined
 		);
 	}
 
@@ -163,7 +162,7 @@
 			videoElement,
 			newTime,
 			timing,
-			scrubbing ? { scrubbing: true, deferMs: HOLD_DEFER_MS } : undefined
+			scrubbing ? { scrubbing: true, deferMs: KEY_REPEAT_DEFER_MS } : undefined
 		);
 	}
 

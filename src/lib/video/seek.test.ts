@@ -339,4 +339,33 @@ describe('deferred native seeks during active scrub', () => {
 		fake.land();
 		unregister();
 	});
+
+	test('a deferred scrub supersedes an earlier pending native seek', () => {
+		vi.useFakeTimers();
+		const fake = new FakeVideo();
+		const element = fake as unknown as HTMLVideoElement;
+		const unregister = registerSeekPreview(element, {
+			show: () => {},
+			active: () => true
+		});
+
+		// First non-scrub seek is in flight, second queues in `pending`, then a
+		// deferred scrub supersedes it (e.g. reversing direction during key repeats).
+		seek(element, 0.15, timing);
+		seek(element, 0.95, timing);
+		seek(element, 0.55, timing, { scrubbing: true, deferMs: 160 });
+		expect(fake.assigned).toEqual([0.15]);
+		expect(targetTime(element)).toBe(0.55);
+
+		// When the in-flight seek lands, the superseded pending target must not run.
+		fake.land();
+		expect(fake.assigned).toEqual([0.15]);
+		expect(seekPending(element)).toBe(true);
+
+		vi.advanceTimersByTime(160);
+		expect(fake.assigned).toEqual([0.15, 0.55]);
+		fake.land();
+		expect(seekPending(element)).toBe(false);
+		unregister();
+	});
 });
