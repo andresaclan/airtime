@@ -100,7 +100,7 @@ struct HomeView: View {
 							}
 						}
 					}
-					if let group = latestGroup(trendGroups(app.sessions)), let latest = group.points.last {
+					if let group = latestGroup(app.trendGroups), let latest = group.points.last {
 						FlightOverview(group: group, latest: latest)
 					}
 					if !app.sessions.isEmpty {

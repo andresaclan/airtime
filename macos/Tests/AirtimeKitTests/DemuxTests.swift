@@ -53,6 +53,10 @@ struct DemuxTests {
 			let moov = try #require(VideoTiming.readMoov(url))
 			let timing = try #require(VideoTiming.parse(moov: moov))
 			let index = try #require(VideoTrackIndex.parse(moov: moov))
+			let combined = try #require(VideoTrackIndex.parseTimingAndTrack(moov: moov))
+			#expect(combined.timing == timing)
+			#expect(combined.index?.frameCount == index.frameCount)
+			#expect(combined.index?.samples == index.samples)
 			#expect(index.frameCount == timing.frameTimes.count)
 			#expect(!index.gops.isEmpty)
 			for f in 0..<index.frameCount {
@@ -62,10 +66,11 @@ struct DemuxTests {
 		}
 	}
 
-	@Test("evicts farthest frame and preserves direction of travel")
+	@Test("evicts behind frames before ahead frames and preserves direction of travel")
 	func ringEvictionAndRetention() {
 		#expect(VideoTrackIndex.pickEvictFrame(frames: [5, 10, 15], target: 10, direction: 1) == 5)
 		#expect(VideoTrackIndex.pickEvictFrame(frames: [5, 10, 15], target: 10, direction: -1) == 15)
+		#expect(VideoTrackIndex.pickEvictFrame(frames: [192, 219, 239], target: 219, direction: -1) == 239)
 		#expect(VideoTrackIndex.pickEvictFrame(frames: [10], target: 10, direction: 1) == nil)
 		#expect(VideoTrackIndex.nearestRingFrame(frames: [10, 20, 30], target: 22, within: 10) == 20)
 		#expect(VideoTrackIndex.shouldKeepDecoded(frame: 12, target: 10, gopMin: 0, gopMax: 59, fast: true, capacity: 24, direction: 1))

@@ -86,7 +86,9 @@ export function trendGroups(sessions: Session[]): TrendGroup[] {
 	for (const session of sessions) {
 		const point = trendPoint(session);
 		if (!point) continue;
-		byType.set(session.jumpType, [...(byType.get(session.jumpType) ?? []), point]);
+		const bucket = byType.get(session.jumpType);
+		if (bucket) bucket.push(point);
+		else byType.set(session.jumpType, [point]);
 	}
 	const order: (JumpType | null)[] = [...JUMP_TYPES.map((type) => type.value), null];
 	return order.flatMap((jumpType) => {

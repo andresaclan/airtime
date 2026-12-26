@@ -16,7 +16,9 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import { isApplePlatform } from '$lib/keybinds';
-	import { detectSourceTimingFromFile } from '$lib/video/frameRate';
+	import { parseVideoTiming, readMoov } from '$lib/video/frameRate';
+	import { parseVideoTimingAndTrack, type VideoTrack } from '$lib/video/demux';
+	import { FrameDecoder } from '$lib/video/frameDecoder';
 	import { HOLD_MS, HOLD_SHOW_MS } from '$lib/video/fineScrub';
 	import { formatFrameClock } from '$lib/video/timecode';
 	import {
@@ -40,7 +42,6 @@
 	import {
 		analyzeMarks,
 		frameOf,
-		markAtFrame,
 		moveMark,
 		newId,
 		placeMark,
@@ -144,6 +145,7 @@
 	// Saving is explicit (⌘S). The session is "dirty" whenever the marks or details
 	// differ from what was last saved or restored for this video.
 	let videoFile: File | null = $state.raw(null);
+	let trackPromise: Promise<VideoTrack | null> | null = $state.raw(null);
 	let fingerprintPromise: Promise<string> | null = null;
 	let sessionId: string | null = $state(null);
 	let sessionCreatedAt: string | null = null;
@@ -189,11 +191,16 @@
 		frameTimes: sourceFrameRate ? frameTimes : null,
 		editGap
 	});
+	let playheadFrame = $derived(frameAt(currentTime, timing));
+	let markFrames = $derived(marks.map((mark) => frameOf(mark.time, timing)));
 	let analysis = $derived(analyzeMarks(marks, timing, timeScale, jumpType));
-	let activeMark = $derived(markAtFrame(marks, currentTime, timing));
+	let activeMark = $derived.by(() => {
+		const idx = markFrames.indexOf(playheadFrame);
+		return idx >= 0 ? marks[idx] : undefined;
+	});
 	let units = $derived(jumpUnits(marks, analysis));
 	// The side panel shows the jump at the playhead, or the last one it passed.
-	let activeJump = $derived(unitAt(units, frameAt(currentTime, timing), timing));
+	let activeJump = $derived(unitAt(units, playheadFrame, timing));
 
 	$effect(() => {
 		if ((resultsOpen || sessionsOpen || keybindsOpen) && isPlaying) videoElement?.pause();
@@ -206,10 +213,16 @@
 		frameRateKnown && !mediaError ? 'known' : frameRateFailed || mediaError ? 'failed' : 'detecting'
 	);
 	let nextAction = $derived(
-		markingStatus === 'known'
-			? markAction(marks, frameAt(currentTime, timing), timing, jumpType)
-			: null
+		markingStatus === 'known' ? markAction(marks, playheadFrame, timing, jumpType) : null
 	);
+	let landingStep: 'landing' | 'plant' = $derived.by(() => {
+		for (let i = markFrames.length - 1; i >= 0; i -= 1) {
+			if (markFrames[i] < playheadFrame) {
+				return marks[i].type === 'takeoff' ? 'landing' : 'plant';
+			}
+		}
+		return 'plant';
+	});
 	let markButtons: ReturnType<typeof MarkButtons> | undefined = $state();
 
 	// On a touchscreen the bar also marks: scrub to a frame, slide up above the bar to
@@ -322,6 +335,7 @@
 		draftStored = false;
 		videoSrc = null;
 		videoFile = null;
+		trackPromise = null;
 		sessionId = null;
 		reviewed = expectedSession = null;
 		requestedTime = seekAfterLoad = null;
@@ -462,14 +476,26 @@
 		void restoreSession(loadId, fingerprintPromise);
 		expectedSession = null;
 
-		void detectSourceTimingFromFile(file)
-			.then((timing) => {
+		// Read and parse `moov` once; only build the WebCodecs sample index when WebCodecs is supported.
+		const decodeSupported = FrameDecoder.supported();
+		const parsed = readMoov(file)
+			.then((bytes) => {
+				if (!bytes) return null;
+				return decodeSupported
+					? parseVideoTimingAndTrack(bytes)
+					: { timing: parseVideoTiming(bytes), track: null };
+			})
+			.catch(() => null);
+		trackPromise = decodeSupported ? parsed.then((res) => res?.track ?? null) : null;
+		void parsed
+			.then((res) => {
 				if (loadId !== activeVideoLoadId) return;
-				const detectedFps = timing?.fps ?? null;
+				const detected = res?.timing ?? null;
+				const detectedFps = detected?.fps ?? null;
 				sourceFrameRate = detectedFps;
-				frameTimes = timing?.frameTimes ?? null;
-				editGap = timing?.editGap ?? 0;
-				variableFrameRate = timing?.variableFrameRate ?? false;
+				frameTimes = detected?.frameTimes ?? null;
+				editGap = detected?.editGap ?? 0;
+				variableFrameRate = detected?.variableFrameRate ?? false;
 				sourceFrameRateChecked = true;
 				if (detectedFps) {
 					frameRate = detectedFps;
@@ -1058,7 +1084,7 @@
 	}
 
 	// The playhead's frame number counts from 1, the way people number frames.
-	let playheadLabel = $derived(frameLabel(frameAt(currentTime, timing), timing));
+	let playheadLabel = $derived(frameLabel(playheadFrame, timing));
 </script>
 
 <svelte:head>
@@ -1573,6 +1599,7 @@
 							bind:videoElement
 							{videoSrc}
 							{videoFile}
+							{trackPromise}
 							bind:isPlaying
 							bind:currentTime
 							bind:duration
@@ -1692,11 +1719,7 @@
 				{#snippet mark()}
 					<MarkButtons
 						bind:this={markButtons}
-						landingStep={marks.findLast(
-							(m) => frameOf(m.time, timing) < frameAt(currentTime, timing)
-						)?.type === 'takeoff'
-							? 'landing'
-							: 'plant'}
+						{landingStep}
 						action={nextAction}
 						frameRate={markingStatus}
 						{jumpType}

@@ -103,7 +103,7 @@ function start(video: HTMLVideoElement, time: number, timing: FrameTiming) {
 	const restoreTarget = () => moveTo(time);
 	const finish = () => {
 		if (!seeked || !presented || inFlight.get(video)?.dispose !== cleanup) return;
-		if (detouring && !pending.has(video)) return restoreTarget();
+		if (detouring && !pending.has(video) && !deferred.has(video)) return restoreTarget();
 		cleanup();
 		inFlight.delete(video);
 		const next = pending.get(video);
@@ -228,7 +228,7 @@ export function seek(
 	video: HTMLVideoElement,
 	time: number,
 	timing: FrameTiming,
-	options?: { scrubbing?: boolean }
+	options?: { scrubbing?: boolean; deferMs?: number }
 ) {
 	// Seeking while the frame rate is measured (just after a video opens) ends the
 	// probe's playback, and the probe then leaves the playhead where the seek put it.
@@ -237,7 +237,8 @@ export function seek(
 	preview?.show(frameAt(time, timing));
 	if (options?.scrubbing && preview?.active?.()) {
 		clearDeferred(video);
-		const timer = setTimeout(() => commitScrub(video), SCRUB_DEFER_MS);
+		pending.delete(video);
+		const timer = setTimeout(() => commitScrub(video), options.deferMs ?? SCRUB_DEFER_MS);
 		deferred.set(video, { time, timing, timer });
 	} else {
 		clearDeferred(video);

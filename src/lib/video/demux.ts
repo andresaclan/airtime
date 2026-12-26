@@ -4,6 +4,7 @@
  * on demand by the hardware frame decoder (frameDecoder.ts).
  */
 import {
+	analyzeFrameTimestamps,
 	buildCompositionTimes,
 	buildPresentedFrames,
 	findChild,
@@ -20,7 +21,8 @@ import {
 	readUint32,
 	readUint64,
 	type Box,
-	type SampleTables
+	type SampleTables,
+	type VideoTiming
 } from './frameRate';
 
 export type VideoSample = {
@@ -114,6 +116,7 @@ function parseSampleEntry(
 function parseRotation(view: DataView, tkhd: Box | null): 0 | 90 | 180 | 270 {
 	if (!tkhd) return 0;
 	const payload = tkhd.start + tkhd.headerSize;
+	if (payload + 1 > tkhd.end) return 0;
 	const version = view.getUint8(payload);
 	const matrix = payload + (version === 1 ? 52 : 40);
 	if (matrix + 36 > tkhd.end) return 0;
@@ -159,6 +162,106 @@ function sampleOffsets(
 	return offsets.length === sizes.length ? offsets : null;
 }
 
+function parseTrackFromTrak(
+	view: DataView,
+	trak: Box,
+	movieTimescale: number | null,
+	precomputed?: { timescale: number; cts: number[]; ticks: number[] }
+): VideoTrack | null {
+	const mdia = findChild(view, trak, 'mdia');
+	const mdhd = findChild(view, mdia, 'mdhd');
+	const timescale = precomputed?.timescale ?? (mdhd ? parseTimescale(view, mdhd) : null);
+	const stbl = findChild(view, findChild(view, mdia, 'minf'), 'stbl');
+	const sttsBox = findChild(view, stbl, 'stts');
+	const stsdBox = findChild(view, stbl, 'stsd');
+	const stszBox = findChild(view, stbl, 'stsz');
+	const stscBox = findChild(view, stbl, 'stsc');
+	const stcoBox = findChild(view, stbl, 'stco') ?? findChild(view, stbl, 'co64');
+	if (!timescale || !sttsBox || !stsdBox || !stszBox || !stscBox || !stcoBox) return null;
+
+	let cts: number[];
+	let ticks: number[];
+	if (precomputed) {
+		cts = precomputed.cts;
+		ticks = precomputed.ticks;
+	} else {
+		const stts = parseStts(view, sttsBox);
+		if (!stts || stts.length === 0) return null;
+		const cttsBox = findChild(view, stbl, 'ctts');
+		const elstBox = findChild(view, findChild(view, trak, 'edts'), 'elst');
+		const tables: SampleTables = {
+			timescale,
+			movieTimescale: movieTimescale ?? timescale,
+			stts,
+			ctts: (cttsBox && parseCtts(view, cttsBox)) || [],
+			elst: (elstBox && parseElst(view, elstBox)) || []
+		};
+		cts = buildCompositionTimes(tables);
+		ticks = buildPresentedFrames(tables, cts).ticks;
+	}
+
+	const entry = parseSampleEntry(view, stsdBox);
+	const sizes = parseStsz(view, stszBox);
+	const stsc = parseEntries(
+		view,
+		stscBox,
+		() => 12,
+		(offset) => ({
+			firstChunk: readUint32(view, offset),
+			perChunk: readUint32(view, offset + 4)
+		})
+	);
+	const wide = readType(view, stcoBox.start + 4) === 'co64';
+	const chunkOffsets = parseEntries(
+		view,
+		stcoBox,
+		() => (wide ? 8 : 4),
+		(offset) => (wide ? readUint64(view, offset) : readUint32(view, offset))
+	);
+	if (!entry || !sizes || !stsc || !chunkOffsets) return null;
+	if (cts.length !== sizes.length) return null;
+	const offsets = sampleOffsets(chunkOffsets, stsc, sizes);
+	if (!offsets) return null;
+
+	const stssBox = findChild(view, stbl, 'stss');
+	const sync = stssBox
+		? new Set(
+				parseEntries(
+					view,
+					stssBox,
+					() => 4,
+					(offset) => readUint32(view, offset)
+				) ?? []
+			)
+		: null;
+
+	const frameOfTicks = new Map<number, number>();
+	for (let frame = 0; frame < ticks.length; frame += 1) {
+		frameOfTicks.set(ticks[frame], frame);
+	}
+
+	const samples = new Array<VideoSample>(sizes.length);
+	for (let i = 0; i < sizes.length; i += 1) {
+		samples[i] = {
+			offset: offsets[i],
+			size: sizes[i],
+			key: sync ? sync.has(i + 1) : true,
+			cts: cts[i],
+			frame: frameOfTicks.get(cts[i]) ?? -1
+		};
+	}
+	return {
+		codec: entry.codec,
+		description: entry.description,
+		codedWidth: entry.width,
+		codedHeight: entry.height,
+		rotation: parseRotation(view, findChild(view, trak, 'tkhd')),
+		timescale,
+		samples,
+		frameCount: ticks.length
+	};
+}
+
 /** The first video track of a `moov` box (or a whole file), or null when it can't be decoded with WebCodecs. */
 export function parseVideoTrack(bytes: ArrayBuffer): VideoTrack | null {
 	const view = new DataView(bytes);
@@ -171,51 +274,42 @@ export function parseVideoTrack(bytes: ArrayBuffer): VideoTrack | null {
 		const mdia = findChild(view, trak, 'mdia');
 		const hdlr = findChild(view, mdia, 'hdlr');
 		if (!hdlr || parseHdlrHandlerType(view, hdlr) !== 'vide') continue;
+		return parseTrackFromTrak(view, trak, movieTimescale);
+	}
+	return null;
+}
+
+/**
+ * Parses both frame timing and the WebCodecs track index from `moov` in a single pass,
+ * computing and sorting composition timestamps once instead of twice.
+ */
+export function parseVideoTimingAndTrack(bytes: ArrayBuffer): {
+	timing: VideoTiming | null;
+	track: VideoTrack | null;
+} {
+	const view = new DataView(bytes);
+	const moov = parseBoxes(view, 0, view.byteLength).find((box) => box.type === 'moov');
+	if (!moov) return { timing: null, track: null };
+	const mvhd = findChild(view, moov, 'mvhd');
+	const movieTimescale = mvhd ? parseTimescale(view, mvhd) : null;
+
+	let sawVideoTrack = false;
+	for (const trak of getChildren(view, moov).filter((box) => box.type === 'trak')) {
+		const mdia = findChild(view, trak, 'mdia');
+		const hdlr = findChild(view, mdia, 'hdlr');
+		if (!hdlr || parseHdlrHandlerType(view, hdlr) !== 'vide') continue;
+		const isFirstVideo = !sawVideoTrack;
+		sawVideoTrack = true;
+
 		const mdhd = findChild(view, mdia, 'mdhd');
 		const timescale = mdhd ? parseTimescale(view, mdhd) : null;
 		const stbl = findChild(view, findChild(view, mdia, 'minf'), 'stbl');
 		const sttsBox = findChild(view, stbl, 'stts');
-		const stsdBox = findChild(view, stbl, 'stsd');
-		const stszBox = findChild(view, stbl, 'stsz');
-		const stscBox = findChild(view, stbl, 'stsc');
-		const stcoBox = findChild(view, stbl, 'stco') ?? findChild(view, stbl, 'co64');
-		if (!timescale || !sttsBox || !stsdBox || !stszBox || !stscBox || !stcoBox) return null;
+		if (!timescale || !sttsBox) continue;
 
 		const stts = parseStts(view, sttsBox);
-		if (!stts || stts.length === 0) return null;
-		const entry = parseSampleEntry(view, stsdBox);
-		const sizes = parseStsz(view, stszBox);
-		const stsc = parseEntries(
-			view,
-			stscBox,
-			() => 12,
-			(offset) => ({
-				firstChunk: readUint32(view, offset),
-				perChunk: readUint32(view, offset + 4)
-			})
-		);
-		const wide = readType(view, stcoBox.start + 4) === 'co64';
-		const chunkOffsets = parseEntries(
-			view,
-			stcoBox,
-			() => (wide ? 8 : 4),
-			(offset) => (wide ? readUint64(view, offset) : readUint32(view, offset))
-		);
-		if (!entry || !sizes || !stsc || !chunkOffsets) return null;
-		const offsets = sampleOffsets(chunkOffsets, stsc, sizes);
-		if (!offsets) return null;
+		if (!stts || stts.length === 0) continue;
 
-		const stssBox = findChild(view, stbl, 'stss');
-		const sync = stssBox
-			? new Set(
-					parseEntries(
-						view,
-						stssBox,
-						() => 4,
-						(offset) => readUint32(view, offset)
-					) ?? []
-				)
-			: null;
 		const cttsBox = findChild(view, stbl, 'ctts');
 		const elstBox = findChild(view, findChild(view, trak, 'edts'), 'elst');
 		const tables: SampleTables = {
@@ -226,33 +320,30 @@ export function parseVideoTrack(bytes: ArrayBuffer): VideoTrack | null {
 			elst: (elstBox && parseElst(view, elstBox)) || []
 		};
 		const cts = buildCompositionTimes(tables);
-		if (cts.length !== sizes.length) return null;
-		const { ticks } = buildPresentedFrames(tables);
-		const frameOfTicks = new Map<number, number>();
-		ticks.forEach((tick, frame) => frameOfTicks.set(tick, frame));
+		const { times: frameTimes, ticks, editGap } = buildPresentedFrames(tables, cts);
+		const analysis = analyzeFrameTimestamps(frameTimes, tables.timescale);
+		const timing: VideoTiming | null = analysis
+			? {
+					...analysis,
+					editGap,
+					frameTimes,
+					startTime: frameTimes[0],
+					frameCount: frameTimes.length,
+					timescale: tables.timescale
+				}
+			: null;
 
-		const samples: VideoSample[] = [];
-		for (let i = 0; i < sizes.length; i += 1) {
-			samples.push({
-				offset: offsets[i],
-				size: sizes[i],
-				key: sync ? sync.has(i + 1) : true,
-				cts: cts[i],
-				frame: frameOfTicks.get(cts[i]) ?? -1
-			});
+		let track: VideoTrack | null = null;
+		if (isFirstVideo) {
+			try {
+				track = parseTrackFromTrak(view, trak, movieTimescale, { timescale, cts, ticks });
+			} catch {
+				track = null;
+			}
 		}
-		return {
-			codec: entry.codec,
-			description: entry.description,
-			codedWidth: entry.width,
-			codedHeight: entry.height,
-			rotation: parseRotation(view, findChild(view, trak, 'tkhd')),
-			timescale,
-			samples,
-			frameCount: ticks.length
-		};
+		return { timing, track };
 	}
-	return null;
+	return { timing: null, track: null };
 }
 
 export async function readVideoTrack(file: Blob): Promise<VideoTrack | null> {

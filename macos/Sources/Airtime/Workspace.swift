@@ -1,3 +1,4 @@
+import AVFoundation
 import AirtimeKit
 import AirtimePlayer
 import Foundation
@@ -32,6 +33,8 @@ final class Workspace {
 	private var baseline: Session.Signature
 	@ObservationIgnored private var draftWrite: Task<Void, Never>?
 	@ObservationIgnored private var restoring = false
+	@ObservationIgnored private var stillCache: [Int: CGImage] = [:]
+	@ObservationIgnored private var stillGenerator: AVAssetImageGenerator?
 
 	init(store: Store, player: VideoPlayer, info: VideoInfo, fingerprint: String) {
 		self.store = store
@@ -361,4 +364,39 @@ final class Workspace {
 	}
 
 	func markName(_ mark: Mark) -> String { markNames[mark.id] ?? markStep(marks, mark).label(jumpType) }
+
+	// MARK: Mark thumbnails
+
+	func cachedStill(forFrame frame: Int) -> CGImage? {
+		stillCache[frame]
+	}
+
+	/// Loads a thumbnail for `frame`, preferring the cache and falling back to one shared
+	/// `AVAssetImageGenerator` sized to the 520×260 thumbnail budget per video.
+	func loadStill(forFrame frame: Int) async -> CGImage? {
+		if let hit = stillCache[frame] { return hit }
+		let generator: AVAssetImageGenerator
+		if let existing = stillGenerator {
+			generator = existing
+		} else {
+			let created = AVAssetImageGenerator(asset: AVURLAsset(url: info.url))
+			created.appliesPreferredTrackTransform = true
+			created.maximumSize = CGSize(width: 520, height: 260)
+			created.requestedTimeToleranceBefore = .zero
+			created.requestedTimeToleranceAfter = .zero
+			stillGenerator = created
+			generator = created
+		}
+		let time = timing.seekTime(ofFrame: frame, duration: info.duration) + timing.editGap
+		guard let image = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600_000)).image else {
+			return nil
+		}
+		storeStill(image, forFrame: frame)
+		return image
+	}
+
+	private func storeStill(_ image: CGImage, forFrame frame: Int) {
+		if stillCache.count >= 64 { stillCache.removeAll() }
+		stillCache[frame] = image
+	}
 }

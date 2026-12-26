@@ -45,7 +45,7 @@ struct SessionRows: View {
 			}
 			.font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
 			ForEach(sessions) { session in
-				let summary = sessionSummary(session)
+				let summary = app.summary(for: session)
 				Divider()
 				HStack {
 					Button {
@@ -55,7 +55,7 @@ struct SessionRows: View {
 							Image(systemName: "play.circle").font(.title2).foregroundStyle(.secondary)
 							VStack(alignment: .leading, spacing: 3) {
 								Text(session.title.isEmpty ? session.media.fileName : session.title).font(.headline).lineLimit(1)
-								Text([isoDate(session.recordedAt)?.mediumDate, session.jumpType?.label,
+								Text([app.parsedDate(session.recordedAt)?.mediumDate, session.jumpType?.label,
 									"\(summary.jumps) jump\(summary.jumps == 1 ? "" : "s")"].compactMap { $0 }.joined(separator: " · "))
 									.foregroundStyle(.secondary).lineLimit(1)
 							}
@@ -65,7 +65,7 @@ struct SessionRows: View {
 						.contentShape(Rectangle()).frame(height: 62)
 					}
 					.buttonStyle(.plain)
-					.help("Open \(session.media.fileName) · Saved \(isoDate(session.updatedAt)?.dateTime ?? "")")
+					.help("Open \(session.media.fileName) · Saved \(app.parsedDate(session.updatedAt)?.dateTime ?? "")")
 					Button("Results", systemImage: "chart.bar") { app.showResults(session) }
 						.labelStyle(.iconOnly).buttonStyle(.borderless).help("View results").padding(.leading, 18)
 					Menu("More", systemImage: "ellipsis") { actions(session) }
@@ -108,7 +108,7 @@ struct TrendsView: View {
 	@State private var selected: String?
 
 	var body: some View {
-		let groups = trendGroups(app.sessions)
+		let groups = app.trendGroups
 		if groups.isEmpty {
 			VStack(spacing: 8) {
 				Text("No trends yet").font(.system(size: 14, weight: .medium))

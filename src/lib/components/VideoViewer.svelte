@@ -8,9 +8,15 @@
 		type FrameTiming
 	} from '$lib/video/frames';
 	import { settledDisplayedFrame, trackPresentedFrames } from '$lib/video/presentedFrame';
-	import { mediaTime, mediaTimelineKnown, MEDIA_TIMELINE_EVENT } from '$lib/video/mediaTime';
+	import {
+		mediaTime,
+		mediaTimelineKnown,
+		MEDIA_TIMELINE_EVENT,
+		observeMediaTimeline
+	} from '$lib/video/mediaTime';
 	import { pictureBox } from '$lib/video/pictureBox';
 	import { FrameDecoder, type Rotation } from '$lib/video/frameDecoder';
+	import type { VideoTrack } from '$lib/video/demux';
 	import {
 		clearSeeks,
 		isProbing,
@@ -33,6 +39,8 @@
 		videoSrc: string | null;
 		/** The file behind `videoSrc`, for the scrub preview. */
 		videoFile?: File | null;
+		/** Shared pre-parsed track index from `+page.svelte` to avoid reading/parsing `moov` twice. */
+		trackPromise?: Promise<VideoTrack | null> | null;
 		isPlaying: boolean;
 		currentTime: number;
 		duration: number;
@@ -63,6 +71,7 @@
 		videoElement = $bindable(null),
 		videoSrc,
 		videoFile = null,
+		trackPromise = null,
 		isPlaying = $bindable(false),
 		currentTime = $bindable(0),
 		duration = $bindable(0),
@@ -136,6 +145,8 @@
 	// ---- On-demand hardware frame preview (no scrub cache) ----
 
 	let previewCanvas: HTMLCanvasElement | null = $state(null);
+	let previewContext: CanvasRenderingContext2D | null = null;
+	let previewContextCanvas: HTMLCanvasElement | null = null;
 	/** Frame on the preview canvas while it covers the video; null when hidden. */
 	let previewFrame: number | null = $state(null);
 	let videoBox = $state({ left: 0, top: 0, width: 0, height: 0 });
@@ -191,20 +202,35 @@
 		if (!previewCanvas || !videoElement || !videoElement.paused) return;
 		if (previewTarget === null || videoShows(previewTarget)) return;
 		if (offTarget(frame) > offTarget(previewFrame ?? videoPresented)) return;
-		const context = previewCanvas.getContext('2d');
+		if (previewContextCanvas !== previewCanvas) {
+			previewContextCanvas = previewCanvas;
+			previewContext = previewCanvas.getContext('2d', { alpha: false });
+		}
+		const context = previewContext;
 		if (!context) return;
 		const quarterTurn = rotation === 90 || rotation === 270;
-		const width = quarterTurn ? image.displayHeight : image.displayWidth;
-		const height = quarterTurn ? image.displayWidth : image.displayHeight;
+		const nativeW = quarterTurn ? image.displayHeight : image.displayWidth;
+		const nativeH = quarterTurn ? image.displayWidth : image.displayHeight;
+		let width = nativeW;
+		let height = nativeH;
+		if (videoBox.width > 0 && videoBox.height > 0 && nativeW > 0 && nativeH > 0) {
+			const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+			const targetW = Math.min(nativeW, Math.max(256, Math.ceil(videoBox.width * dpr * zoomLevel)));
+			const scale = targetW / nativeW;
+			width = Math.max(1, Math.round(nativeW * scale));
+			height = Math.max(1, Math.round(nativeH * scale));
+		}
 		if (previewCanvas.width !== width) previewCanvas.width = width;
 		if (previewCanvas.height !== height) previewCanvas.height = height;
 		if (rotation === 0) {
-			context.drawImage(image, 0, 0);
+			context.drawImage(image, 0, 0, width, height);
 		} else {
+			const drawW = quarterTurn ? height : width;
+			const drawH = quarterTurn ? width : height;
 			context.save();
 			context.translate(width / 2, height / 2);
 			context.rotate((rotation * Math.PI) / 180);
-			context.drawImage(image, -image.displayWidth / 2, -image.displayHeight / 2);
+			context.drawImage(image, -drawW / 2, -drawH / 2, drawW, drawH);
 			context.restore();
 		}
 		previewFrame = frame;
@@ -212,6 +238,7 @@
 
 	$effect(() => {
 		const file = videoFile;
+		const track = trackPromise ?? undefined;
 		if (!file || !FrameDecoder.supported()) return;
 		const decoder = new FrameDecoder(
 			file,
@@ -230,7 +257,8 @@
 				) {
 					decoder.request(previewTarget, offTarget(previewFrame ?? videoPresented));
 				}
-			}
+			},
+			track
 		);
 		frameDecoder = decoder;
 		return () => {
@@ -270,11 +298,19 @@
 			handle = video.requestVideoFrameCallback(onFrame);
 			const timing = previewTiming();
 			if (!timing) return;
-			videoPresented = frameOfPresentedTime(mediaTime(video, metadata.mediaTime), timing);
+			observeMediaTimeline(video, metadata.mediaTime, timing);
+			const actual = mediaTime(video, metadata.mediaTime);
+			if (actual < (timing.frameTimes?.[0] ?? 0) - 1e-5) return;
+			videoPresented = frameOfPresentedTime(actual, timing);
 			if (!video.seeking) videoFrame = videoPresented;
 			if (previewFrame === null || previewTarget === null) return;
 			if (videoShows(previewTarget)) hidePreview();
-			else if (offTarget(videoPresented) <= offTarget(previewFrame)) previewFrame = null;
+			else if (
+				offTarget(videoPresented) < offTarget(previewFrame) ||
+				(!video.seeking && offTarget(videoPresented) === offTarget(previewFrame))
+			) {
+				previewFrame = null;
+			}
 		};
 		// A seek to the frame already on screen may present nothing new. Only then: WebKit
 		// can also land a seek without presenting its frame yet, and hiding the preview

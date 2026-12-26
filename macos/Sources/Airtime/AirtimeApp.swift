@@ -94,12 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		}
 	}
 
-	/// Unsaved edits live in their draft. If it can't be written, say so before quitting.
+	/// Unsaved edits live in their draft (or pending session queue). If any can't be written, say so before quitting.
 	func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 		MainActor.assumeIsolated {
-			guard let workspace = app?.workspace, workspace.isDirty, !workspace.flushDraft() else { return .terminateNow }
+			let pendingSaved = app?.flushPendingWrites() ?? true
+			let draftFailed = app?.workspace.map { $0.isDirty && !$0.flushDraft() } ?? false
+			guard !pendingSaved || draftFailed else { return .terminateNow }
 			let alert = NSAlert()
-			alert.messageText = "Your unsaved marks couldn't be kept"
+			alert.messageText = pendingSaved ? "Your unsaved marks couldn't be kept" : "Your session edits couldn't be saved"
 			alert.informativeText = "Airtime couldn't write them to disk. Save the session first, or quit and lose them."
 			alert.addButton(withTitle: "Cancel")
 			alert.addButton(withTitle: "Quit Anyway")

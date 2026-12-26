@@ -308,20 +308,81 @@ export function buildCompositionTimes(tables: SampleTables): number[] {
 }
 
 /**
+ * Sorts `values` ascending in place. Real video composition times are either already sorted
+ * (no B-frames) or locally reordered within a small window (<= 16 frames), so a linear
+ * check + bounded insertion sort handles them in O(n) without a JS comparator sort.
+ */
+function sortNumbers(values: number[]): number[] {
+	let inOrder = true;
+	for (let i = 1; i < values.length; i += 1) {
+		if (values[i] < values[i - 1]) {
+			inOrder = false;
+			break;
+		}
+	}
+	if (inOrder) return values;
+	// Insertion sort when every inversion stays within a small B-frame reorder window;
+	// fall back to native Float64Array sort if anything is widely out of order.
+	const MAX_WINDOW = 32;
+	let fallback = false;
+	for (let i = 1; i < values.length; i += 1) {
+		const v = values[i];
+		let j = i - 1;
+		if (values[j] <= v) continue;
+		const floor = Math.max(0, i - MAX_WINDOW);
+		while (j >= floor && values[j] > v) {
+			values[j + 1] = values[j];
+			j -= 1;
+		}
+		values[j + 1] = v;
+		if (j >= 0 && values[j] > v) {
+			fallback = true;
+			break;
+		}
+	}
+	if (fallback) {
+		const typed = Float64Array.from(values);
+		typed.sort();
+		for (let i = 0; i < typed.length; i += 1) values[i] = typed[i];
+	}
+	return values;
+}
+
+function lowerBound(sorted: readonly number[], value: number): number {
+	let low = 0;
+	let high = sorted.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (sorted[mid] < value) low = mid + 1;
+		else high = mid;
+	}
+	return low;
+}
+
+/**
  * The frames that play, in order: `times[k]` is frame k's presentation time in seconds
  * and `ticks[k]` the composition time (media ticks) of the sample that shows it.
  */
-export function buildPresentedFrames(tables: SampleTables): {
+export function buildPresentedFrames(
+	tables: SampleTables,
+	precomputedCts?: readonly number[]
+): {
 	times: number[];
 	ticks: number[];
 	editGap: number;
 } {
 	const { timescale, movieTimescale, elst } = tables;
-	const compositionTimes = buildCompositionTimes(tables).sort((a, b) => a - b);
+	const compositionTimes = sortNumbers(
+		precomputedCts ? Array.from(precomputedCts) : buildCompositionTimes(tables)
+	);
 
 	if (elst.length === 0) {
+		const times = new Array<number>(compositionTimes.length);
+		for (let i = 0; i < compositionTimes.length; i += 1) {
+			times[i] = compositionTimes[i] / timescale;
+		}
 		return {
-			times: compositionTimes.map((ticks) => ticks / timescale),
+			times,
 			ticks: compositionTimes,
 			editGap: 0
 		};
@@ -337,11 +398,12 @@ export function buildPresentedFrames(tables: SampleTables): {
 			leadingEmpty ??= editStart;
 			// A zero duration means the edit runs to the end of the media.
 			const end = edit.segmentDuration > 0 ? edit.mediaTime + seconds * timescale : Infinity;
-			for (const ticks of compositionTimes) {
-				if (ticks >= edit.mediaTime && ticks < end) {
-					times.push(editStart + (ticks - edit.mediaTime) / timescale);
-					shown.push(ticks);
-				}
+			let i = lowerBound(compositionTimes, edit.mediaTime);
+			for (; i < compositionTimes.length; i += 1) {
+				const ticks = compositionTimes[i];
+				if (ticks >= end) break;
+				times.push(editStart + (ticks - edit.mediaTime) / timescale);
+				shown.push(ticks);
 			}
 		}
 		editStart += seconds;
@@ -349,8 +411,11 @@ export function buildPresentedFrames(tables: SampleTables): {
 	// An edit that starts partway through a frame hides that frame, and ffmpeg moves the
 	// next one back to the start of the edit rather than leave a gap.
 	const gap = times.length > 0 && leadingEmpty !== null ? times[0] - leadingEmpty : 0;
+	if (gap > 0) {
+		for (let i = 0; i < times.length; i += 1) times[i] -= gap;
+	}
 	return {
-		times: gap > 0 ? times.map((time) => time - gap) : times,
+		times,
 		ticks: shown,
 		editGap: Math.max(0, gap)
 	};
@@ -359,13 +424,54 @@ export function buildPresentedFrames(tables: SampleTables): {
 // Longer gaps (a pause in recording) say nothing about the frame rate.
 const MAX_FRAMES_PER_GAP = 8;
 
-function median(values: number[]): number {
-	const sorted = [...values].sort((a, b) => a - b);
-	const mid = Math.floor(sorted.length / 2);
-	if (sorted.length % 2 === 0) {
-		return (sorted[mid - 1] + sorted[mid]) / 2;
+/** Exact median of positive frame deltas in O(n) when delta cardinality is small (typical MP4/MOV). */
+function medianPositiveDelta(frameTimes: readonly number[]): number {
+	const freq = new Map<number, number>();
+	let count = 0;
+	let overflow = false;
+	for (let i = 1; i < frameTimes.length; i += 1) {
+		const delta = frameTimes[i] - frameTimes[i - 1];
+		if (!(delta > 0)) continue;
+		count += 1;
+		if (!overflow) {
+			const prev = freq.get(delta);
+			if (prev !== undefined) {
+				freq.set(delta, prev + 1);
+			} else if (freq.size < 1024) {
+				freq.set(delta, 1);
+			} else {
+				overflow = true;
+			}
+		}
 	}
-	return sorted[mid];
+	if (count === 0) return NaN;
+	const mid = count >>> 1;
+	if (!overflow) {
+		const entries = Array.from(freq.entries()).sort((a, b) => a[0] - b[0]);
+		let seen = 0;
+		let prevDelta = 0;
+		for (let i = 0; i < entries.length; i += 1) {
+			const [delta, c] = entries[i];
+			const nextSeen = seen + c;
+			if (count % 2 === 0) {
+				if (seen < mid && nextSeen >= mid) prevDelta = delta;
+				if (nextSeen > mid) {
+					return seen === mid ? (prevDelta + delta) / 2 : delta;
+				}
+			} else if (nextSeen > mid) {
+				return delta;
+			}
+			seen = nextSeen;
+		}
+	}
+	const positive = new Float64Array(count);
+	let p = 0;
+	for (let i = 1; i < frameTimes.length; i += 1) {
+		const delta = frameTimes[i] - frameTimes[i - 1];
+		if (delta > 0) positive[p++] = delta;
+	}
+	positive.sort();
+	return count % 2 === 0 ? (positive[mid - 1] + positive[mid]) / 2 : positive[mid];
 }
 
 /** The nearest standard rate within `tolerance` (a ratio), else `fps` to two decimals. */
@@ -389,15 +495,25 @@ export function analyzeFrameTimestamps(
 	frameTimes: number[],
 	timescale: number
 ): FrameTimingAnalysis | null {
-	const deltas = frameTimes.slice(1).map((time, i) => time - frameTimes[i]);
-	const typical = median(deltas.filter((delta) => delta > 0));
+	if (frameTimes.length < 2) return null;
+	const typical = medianPositiveDelta(frameTimes);
 	if (!(typical > 0)) return null;
 
-	const regular = deltas.filter((delta) => Math.abs(delta - typical) <= 0.5 * typical);
-	const duration = regular.reduce((sum, delta) => sum + delta, 0) / regular.length;
+	const halfTypical = 0.5 * typical;
+	let regularSum = 0;
+	let regularCount = 0;
+	for (let i = 1; i < frameTimes.length; i += 1) {
+		const delta = frameTimes[i] - frameTimes[i - 1];
+		if (Math.abs(delta - typical) <= halfTypical) {
+			regularSum += delta;
+			regularCount += 1;
+		}
+	}
+	const duration = regularSum / regularCount;
 	let frames = 0;
 	let span = 0;
-	for (const delta of deltas) {
+	for (let i = 1; i < frameTimes.length; i += 1) {
+		const delta = frameTimes[i] - frameTimes[i - 1];
 		const spanned = Math.round(delta / duration);
 		if (spanned < 1 || spanned > MAX_FRAMES_PER_GAP) continue;
 		frames += spanned;
@@ -411,12 +527,17 @@ export function analyzeFrameTimestamps(
 	// Rounding timestamps to the tick moves a duration by up to one tick; a quarter frame
 	// allows for that when ticks are coarse and for jitter that never adds up to a frame.
 	const allowed = Math.max(1 / timescale, 0.25 * frameDuration) + 1e-9;
-	const uneven = deltas.some((delta) => Math.abs(delta - frameDuration) > allowed);
+	let uneven = false;
 	const start = frameTimes[0];
-	const maxDriftFrames = frameTimes.reduce(
-		(worst, time, k) => Math.max(worst, Math.abs((time - start) * fps - k)),
-		0
-	);
+	let maxDriftFrames = 0;
+	for (let k = 0; k < frameTimes.length; k += 1) {
+		if (k > 0 && !uneven) {
+			const delta = frameTimes[k] - frameTimes[k - 1];
+			if (Math.abs(delta - frameDuration) > allowed) uneven = true;
+		}
+		const drift = Math.abs((frameTimes[k] - start) * fps - k);
+		if (drift > maxDriftFrames) maxDriftFrames = drift;
+	}
 
 	return {
 		fps,

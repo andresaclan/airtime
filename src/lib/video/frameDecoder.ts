@@ -15,14 +15,21 @@
 import { readVideoTrack, type VideoSample, type VideoTrack } from './demux';
 
 const MB = 1024 * 1024;
-/** Read window for compressed sample bytes from the file (not a frame cache). */
-const READ_WINDOW_DESKTOP = 4 * MB;
-const READ_WINDOW_MOBILE = 2 * MB;
+/** Read chunk size for compressed sample bytes from the file (LRU block cache). */
+const READ_CHUNK_DESKTOP = 4 * MB;
+const READ_CHUNK_MOBILE = 2 * MB;
+const MAX_CHUNKS_DESKTOP = 8;
+const MAX_CHUNKS_MOBILE = 4;
 /** Maximum samples in flight inside VideoDecoder before awaiting dequeue. */
 const QUEUE_LIMIT_DESKTOP = 12;
 const QUEUE_LIMIT_MOBILE = 4;
 /** Watchdog timeout if a hardware decoder stops draining its output pool. */
 const DEQUEUE_TIMEOUT_MS = 2000;
+/**
+ * Grace period after `decodeQueueSize === 0` for an async GPU/VideoToolbox pipeline
+ * to deliver an already-fed target frame before feeding additional trailing samples.
+ */
+const OUTPUT_SETTLE_MS = 20;
 /** Maximum runtime decoder errors before falling back to native `<video>` seeking. */
 const MAX_DECODER_FAILURES = 3;
 /** Idle delay before refining a fast-scrub neighbor frame to the exact target frame. */
@@ -236,7 +243,9 @@ export function pickEvictFrame(
 		if (frame === target) continue;
 		const delta = frame - target;
 		const behind = delta * direction < 0;
-		const score = Math.abs(delta) * (behind ? 1.25 : 1);
+		// Always evict frames behind the direction of travel before frames ahead of it,
+		// so backward lookahead batches don't immediately evict their own newest frames.
+		const score = behind ? 1e9 + Math.abs(delta) : Math.abs(delta);
 		if (score > worstScore) {
 			worstScore = score;
 			worstFrame = frame;
@@ -322,60 +331,134 @@ function waitForIdle(decoder: VideoDecoder): Promise<boolean> {
 }
 
 /**
- * Single-slot sliding byte reader over `Blob`. Reads a contiguous chunk around the
- * requested byte range so decoding a GOP makes at most one `Blob.slice()` I/O call,
- * and subsequent samples in the window are read synchronously with zero microtask overhead.
+ * Bounded LRU chunk reader over `Blob`. Caches a small set of fixed-size aligned
+ * chunks (up to 32 MB desktop / 8 MB mobile) so wiggling across GOPs, 4K GOPs > 4 MB,
+ * and backward lookahead don't repeatedly re-read the entire file, while sample reads
+ * inside cached chunks stay synchronous with zero microtask overhead.
  *
- * Uses a monotonic version counter so a concurrent `clear()` or superseded async read
- * can never commit mismatched `(start, bytes)` state.
+ * Uses a monotonic clear counter so a concurrent `clear()` discards any in-flight
+ * async read instead of repopulating cleared memory.
  */
 export class ByteWindow {
-	private start = 0;
-	private bytes = new Uint8Array(0);
-	private version = 0;
+	private chunks = new Map<number, Uint8Array>();
+	private clearVersion = 0;
 
 	constructor(
 		private file: Blob,
-		private windowBytes: number
+		private windowBytes: number,
+		private maxChunks = MAX_CHUNKS_DESKTOP
 	) {}
 
-	/** Synchronous slice when already buffered; null on window miss. */
-	peek(offset: number, size: number): Uint8Array | null {
-		if (size <= 0 || offset < 0) return null;
-		const end = offset + size;
-		if (offset >= this.start && end <= this.start + this.bytes.length) {
-			return this.bytes.subarray(offset - this.start, end - this.start);
-		}
-		return null;
+	private touch(index: number, chunk: Uint8Array) {
+		this.chunks.delete(index);
+		this.chunks.set(index, chunk);
 	}
 
-	async ensureRange(minOffset: number, maxEnd: number, biasBackward: boolean): Promise<boolean> {
+	private put(index: number, chunk: Uint8Array) {
+		if (this.chunks.has(index)) {
+			this.touch(index, chunk);
+			return;
+		}
+		while (this.chunks.size >= this.maxChunks) {
+			const oldest = this.chunks.keys().next().value;
+			if (oldest === undefined) break;
+			this.chunks.delete(oldest);
+		}
+		this.chunks.set(index, chunk);
+	}
+
+	/** Synchronous slice when already buffered; null on cache miss. */
+	peek(offset: number, size: number): Uint8Array | null {
+		if (size <= 0 || offset < 0) return null;
+		const chunkSize = this.windowBytes;
+		const startIdx = Math.floor(offset / chunkSize);
+		const endIdx = Math.floor((offset + size - 1) / chunkSize);
+		if (startIdx === endIdx) {
+			const chunk = this.chunks.get(startIdx);
+			if (!chunk) return null;
+			const rel = offset - startIdx * chunkSize;
+			if (rel + size > chunk.length) return null;
+			this.touch(startIdx, chunk);
+			return chunk.subarray(rel, rel + size);
+		}
+		for (let idx = startIdx; idx <= endIdx; idx += 1) {
+			if (!this.chunks.has(idx)) return null;
+		}
+		const out = new Uint8Array(size);
+		let dst = 0;
+		for (let idx = startIdx; idx <= endIdx; idx += 1) {
+			const chunk = this.chunks.get(idx)!;
+			this.touch(idx, chunk);
+			const chunkStart = idx * chunkSize;
+			const from = Math.max(0, offset - chunkStart);
+			const to = Math.min(chunk.length, offset + size - chunkStart);
+			if (to < from) return null;
+			out.set(chunk.subarray(from, to), dst);
+			dst += to - from;
+		}
+		return dst === size ? out : null;
+	}
+
+	async ensureRange(minOffset: number, maxEnd: number): Promise<boolean> {
 		if (minOffset < 0 || maxEnd > this.file.size || maxEnd < minOffset) return false;
-		if (minOffset >= this.start && maxEnd <= this.start + this.bytes.length) return true;
-		const span = Math.max(maxEnd - minOffset, this.windowBytes);
-		let winStart = biasBackward ? Math.max(0, maxEnd - span) : minOffset;
-		const winEnd = Math.min(this.file.size, Math.max(maxEnd, winStart + span));
-		winStart = Math.max(0, Math.min(minOffset, winEnd - span));
-		const readVersion = ++this.version;
-		const buf = new Uint8Array(await this.file.slice(winStart, winEnd).arrayBuffer());
-		// Discard if `clear()` or a newer read superseded this one while awaiting I/O.
-		if (this.version !== readVersion) return false;
-		this.start = winStart;
-		this.bytes = buf;
+		if (maxEnd === minOffset) return true;
+		const chunkSize = this.windowBytes;
+		const firstIdx = Math.floor(minOffset / chunkSize);
+		// Cap prefetch to the LRU budget so early chunks aren't evicted before the caller reads them.
+		const lastIdx = Math.min(Math.floor((maxEnd - 1) / chunkSize), firstIdx + this.maxChunks - 1);
+
+		// Find contiguous runs of missing aligned chunks and fetch each run in one slice read.
+		let idx = firstIdx;
+		while (idx <= lastIdx) {
+			if (this.chunks.has(idx)) {
+				this.touch(idx, this.chunks.get(idx)!);
+				idx += 1;
+				continue;
+			}
+			const runStart = idx;
+			while (idx <= lastIdx && !this.chunks.has(idx)) idx += 1;
+			const runEnd = idx - 1;
+			const readStart = runStart * chunkSize;
+			const readEnd = Math.min(this.file.size, (runEnd + 1) * chunkSize);
+			const clearVer = this.clearVersion;
+			const buf = new Uint8Array(await this.file.slice(readStart, readEnd).arrayBuffer());
+			if (this.clearVersion !== clearVer) return false;
+			if (runStart === runEnd) {
+				this.put(runStart, buf);
+			} else {
+				// Copy each chunk out so evicting one chunk doesn't pin the multi-chunk ArrayBuffer.
+				for (let c = runStart; c <= runEnd; c += 1) {
+					const sliceFrom = (c - runStart) * chunkSize;
+					const sliceTo = Math.min(buf.length, sliceFrom + chunkSize);
+					if (sliceTo > sliceFrom) {
+						this.put(c, buf.slice(sliceFrom, sliceTo));
+					}
+				}
+			}
+		}
 		return true;
 	}
 
-	async slice(offset: number, size: number, biasBackward: boolean): Promise<Uint8Array | null> {
+	async slice(offset: number, size: number): Promise<Uint8Array | null> {
+		if (size <= 0 || offset < 0 || offset + size > this.file.size) return null;
 		const cached = this.peek(offset, size);
 		if (cached) return cached;
-		const ok = await this.ensureRange(offset, offset + size, biasBackward);
+		const chunkSize = this.windowBytes;
+		const firstIdx = Math.floor(offset / chunkSize);
+		const lastIdx = Math.floor((offset + size - 1) / chunkSize);
+		if (lastIdx - firstIdx + 1 > this.maxChunks) {
+			const clearVer = this.clearVersion;
+			const bytes = new Uint8Array(await this.file.slice(offset, offset + size).arrayBuffer());
+			if (this.clearVersion !== clearVer || bytes.length !== size) return null;
+			return bytes;
+		}
+		const ok = await this.ensureRange(offset, offset + size);
 		return ok ? this.peek(offset, size) : null;
 	}
 
 	clear() {
-		this.version += 1;
-		this.start = 0;
-		this.bytes = new Uint8Array(0);
+		this.clearVersion += 1;
+		this.chunks.clear();
 	}
 }
 
@@ -386,6 +469,8 @@ export class FrameDecoder {
 
 	private track: VideoTrack | null = null;
 	private index: GopIndex | null = null;
+	private candidateConfigs: VideoDecoderConfig[] = [];
+	private nextProbeIndex = 0;
 	private configs: VideoDecoderConfig[] = [];
 	private configIndex = 0;
 	private naluLenSize = 4;
@@ -415,6 +500,7 @@ export class FrameDecoder {
 	private target: number | null = null;
 	private lastRequested = -1;
 	private lastDrawn = -1;
+	private lastDrawAt = 0;
 	private direction: 1 | -1 = 1;
 	private velocity = 1;
 	private lastRequestAt = 0;
@@ -423,6 +509,7 @@ export class FrameDecoder {
 	private generation = 0;
 	private activeJobGen = -1;
 	private jobActive = false;
+	private jobFeeding = false;
 	private jobFrame = -1;
 	private jobStartGop = -1;
 	private jobGop = -1;
@@ -433,7 +520,13 @@ export class FrameDecoder {
 	private jobEmittedTarget = false;
 	private pendingDecode = false;
 	private refineTimer: ReturnType<typeof setTimeout> | undefined;
+	private outputWaiter: {
+		frame: number;
+		resolve: (arrived: boolean) => void;
+		timer: ReturnType<typeof setTimeout> | undefined;
+	} | null = null;
 	private failures = 0;
+	private recovering = false;
 	private disposed = false;
 
 	private onVisibilityChange: (() => void) | null = null;
@@ -442,27 +535,52 @@ export class FrameDecoder {
 		file: Blob,
 		private onDraw: (frame: number, image: VideoFrame, rotation: Rotation) => void,
 		private onUnsupported: () => void = () => {},
-		private onReady: () => void = () => {}
+		private onReady: () => void = () => {},
+		trackPromise?: Promise<VideoTrack | null>
 	) {
 		this.lowMemory = isLowMemoryDevice();
 		this.queueLimit = this.lowMemory ? QUEUE_LIMIT_MOBILE : QUEUE_LIMIT_DESKTOP;
-		this.reader = new ByteWindow(file, this.lowMemory ? READ_WINDOW_MOBILE : READ_WINDOW_DESKTOP);
+		this.reader = new ByteWindow(
+			file,
+			this.lowMemory ? READ_CHUNK_MOBILE : READ_CHUNK_DESKTOP,
+			this.lowMemory ? MAX_CHUNKS_MOBILE : MAX_CHUNKS_DESKTOP
+		);
 		if (typeof document !== 'undefined') {
 			this.onVisibilityChange = () => {
 				if (document.hidden) this.releaseFrames();
 			};
 			document.addEventListener('visibilitychange', this.onVisibilityChange);
 		}
-		void this.init(file);
+		void this.init(file, trackPromise);
 	}
 
 	static supported(): boolean {
 		return typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
 	}
 
-	private async init(file: Blob) {
+	private async probeNextSupportedConfig(): Promise<boolean> {
+		while (this.nextProbeIndex < this.candidateConfigs.length) {
+			const candidate = this.candidateConfigs[this.nextProbeIndex++];
+			try {
+				const result = await VideoDecoder.isConfigSupported(candidate);
+				if (this.disposed) return false;
+				if (result.supported) {
+					this.configs.push(candidate);
+					return true;
+				}
+			} catch {
+				// Try next candidate.
+			}
+		}
+		return false;
+	}
+
+	private async init(file: Blob, trackPromise?: Promise<VideoTrack | null>) {
 		try {
-			const track = await readVideoTrack(file);
+			const track =
+				trackPromise !== undefined
+					? await trackPromise.catch(() => null)
+					: await readVideoTrack(file);
 			if (this.disposed) return;
 			if (!track || track.frameCount === 0 || track.samples.length === 0) {
 				this.fail();
@@ -474,30 +592,23 @@ export class FrameDecoder {
 				codedWidth: track.codedWidth,
 				codedHeight: track.codedHeight
 			};
-			const candidates: VideoDecoderConfig[] = [
+			this.candidateConfigs = [
 				{ ...base, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true },
 				{ ...base, optimizeForLatency: true },
 				base,
 				{ ...base, hardwareAcceleration: 'prefer-software' }
 			];
-			const supported: VideoDecoderConfig[] = [];
-			for (const candidate of candidates) {
-				try {
-					const result = await VideoDecoder.isConfigSupported(candidate);
-					if (this.disposed) return;
-					if (result.supported) supported.push(candidate);
-				} catch {
-					// Try next candidate.
-				}
-			}
-			if (supported.length === 0) {
+			this.nextProbeIndex = 0;
+			this.configs = [];
+			// Probe lazily: stop on the first supported config (1 GPU IPC instead of 4),
+			// and only probe fallback candidates if a runtime decode error occurs.
+			if (!(await this.probeNextSupportedConfig())) {
 				this.fail();
 				return;
 			}
 
 			this.track = track;
 			this.index = buildGopIndex(track);
-			this.configs = supported;
 			this.configIndex = 0;
 			this.naluLenSize = nalLengthSize(track.codec, track.description);
 			this.temporalLayers = hevcTemporalLayers(track.codec, track.description);
@@ -537,26 +648,72 @@ export class FrameDecoder {
 		return decoder;
 	}
 
+	private resolveOutputWaiter(arrived: boolean) {
+		const waiter = this.outputWaiter;
+		if (!waiter) return;
+		this.outputWaiter = null;
+		clearTimeout(waiter.timer);
+		waiter.resolve(arrived);
+	}
+
+	private waitForOutput(wanted: number): Promise<boolean> {
+		if (this.ring.has(wanted)) return Promise.resolve(true);
+		this.resolveOutputWaiter(false);
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (arrived: boolean) => {
+				if (settled) return;
+				settled = true;
+				if (this.outputWaiter?.resolve === finish) this.outputWaiter = null;
+				clearTimeout(waiter.timer);
+				resolve(arrived);
+			};
+			const waiter = {
+				frame: wanted,
+				resolve: finish,
+				timer: setTimeout(() => finish(this.ring.has(wanted)), OUTPUT_SETTLE_MS)
+			};
+			this.outputWaiter = waiter;
+		});
+	}
+
 	private handleDecoderError() {
 		if (this.disposed) return;
+		this.resolveOutputWaiter(false);
 		this.closeDecoder();
 		this.failures += 1;
 		if (this.failures > MAX_DECODER_FAILURES) {
 			this.fail();
 			return;
 		}
-		if (this.configIndex + 1 < this.configs.length) {
-			this.configIndex += 1;
+		if (this.recovering) return;
+		this.recovering = true;
+		void this.recoverFromDecoderError();
+	}
+
+	private async recoverFromDecoderError() {
+		try {
+			if (this.configIndex + 1 < this.configs.length) {
+				this.configIndex += 1;
+			} else if (await this.probeNextSupportedConfig()) {
+				this.configIndex = this.configs.length - 1;
+			}
+		} finally {
+			this.recovering = false;
 		}
+		if (this.disposed) return;
 		if (this.target !== null && !this.ring.has(this.target)) {
 			this.generation += 1;
 			this.activeJobGen = -1;
 			this.jobActive = false;
+			this.jobFeeding = false;
+			this.pendingDecode = false;
 			this.scheduleDecode(this.target, false);
 		}
 	}
 
 	private closeDecoder() {
+		this.resolveOutputWaiter(false);
 		if (this.decoder) {
 			if (this.decoder.state !== 'closed') {
 				try {
@@ -581,6 +738,7 @@ export class FrameDecoder {
 
 	private emitDraw(frame: number, image: VideoFrame) {
 		this.lastDrawn = frame;
+		this.lastDrawAt = performance.now();
 		this.onDraw(frame, image, this.rotation);
 	}
 
@@ -642,15 +800,40 @@ export class FrameDecoder {
 			this.jobEmittedTarget = true;
 			this.storeFrame(frame, image);
 			this.emitDraw(frame, image);
+			if (this.outputWaiter?.frame === frame) this.resolveOutputWaiter(true);
 			return;
 		}
 
 		const currentLookahead =
 			this.jobActive && this.jobIsLookahead && this.activeJobGen === this.generation;
-		if (currentLookahead && frame === this.jobFrame) {
+		if (this.jobActive && this.activeJobGen === this.generation && frame === this.jobFrame) {
 			this.jobEmittedTarget = true;
 			this.storeFrame(frame, image);
+			if (!this.jobIsLookahead && target !== null && !this.ring.has(target)) {
+				this.emitDraw(frame, image);
+			}
+			if (this.outputWaiter?.frame === frame) this.resolveOutputWaiter(true);
 			return;
+		}
+
+		if (this.outputWaiter) {
+			if (frame === this.outputWaiter.frame) {
+				this.jobEmittedTarget = true;
+				this.storeFrame(frame, image);
+				if (!this.jobIsLookahead && target !== null && !this.ring.has(target)) {
+					this.emitDraw(frame, image);
+				}
+				this.resolveOutputWaiter(true);
+				return;
+			}
+			// Decoder is actively draining frames; extend the settle timer so we don't
+			// prematurely dump trailing GOP samples before our target arrives.
+			clearTimeout(this.outputWaiter.timer);
+			const wanted = this.outputWaiter.frame;
+			this.outputWaiter.timer = setTimeout(
+				() => this.resolveOutputWaiter(this.ring.has(wanted)),
+				OUTPUT_SETTLE_MS
+			);
 		}
 
 		const gop = this.index.gops[frameGop];
@@ -676,7 +859,8 @@ export class FrameDecoder {
 				!this.jobIsLookahead &&
 				target !== null &&
 				!this.ring.has(target) &&
-				(this.jobFast || Math.abs(frame - target) > 2)
+				(this.jobFast || Math.abs(frame - target) > 2) &&
+				performance.now() - this.lastDrawAt >= 6
 			) {
 				this.emitDraw(frame, image);
 			}
@@ -747,26 +931,40 @@ export class FrameDecoder {
 			}
 		}
 
-		// 3. Coalesce with an in-flight decode of the same GOP when the new target is
-		//    still ahead of the sample cursor OR already sitting in the reorder buffer.
+		// 3. Coalesce with an in-flight decode of the same GOP (including promoting an
+		//    in-flight lookahead) when the new target is ahead of the feeding cursor or in the DPB.
 		const targetSample = this.index.frameToSample[clamped];
+		const targetGop = targetGopId >= 0 ? this.index.gops[targetGopId] : null;
+		const isLeading =
+			targetGopId > 0 &&
+			targetGop !== null &&
+			targetGop.keyFrame >= 0 &&
+			clamped < targetGop.keyFrame;
 		const bufferedInOrder = this.inDecoder.has(clamped);
 		if (
 			this.jobActive &&
-			!this.jobIsLookahead &&
+			this.activeJobGen === this.generation &&
 			this.jobGop === targetGopId &&
+			!(isLeading && this.streamRandomAccessGop === targetGopId) &&
 			targetSample >= 0 &&
-			(targetSample >= this.streamNextSample || bufferedInOrder)
+			(bufferedInOrder || (this.jobFeeding && targetSample >= this.streamNextSample))
 		) {
 			const gop = this.index.gops[targetGopId];
-			this.jobTargetSample = Math.max(this.jobTargetSample, targetSample);
-			const neededStop = Math.min(
-				gop.end - 1,
-				Math.max(targetSample, this.streamNextSample) + this.index.maxReorder + 1
-			);
-			if (neededStop > this.jobStopSample) this.jobStopSample = neededStop;
+			this.jobIsLookahead = false;
+			this.jobFrame = clamped;
+			if (!bufferedInOrder) {
+				this.jobTargetSample = Math.max(this.jobTargetSample, targetSample);
+				const neededStop = Math.min(
+					gop.end - 1,
+					Math.max(targetSample, this.streamNextSample) + this.index.maxReorder + 1
+				);
+				if (neededStop > this.jobStopSample) this.jobStopSample = neededStop;
+			}
 			this.jobFast = fast;
 			this.jobEmittedTarget = false;
+			if (this.outputWaiter && this.outputWaiter.frame !== clamped) {
+				this.resolveOutputWaiter(false);
+			}
 			return;
 		}
 
@@ -776,6 +974,8 @@ export class FrameDecoder {
 
 	private scheduleDecode(frame: number, fast: boolean) {
 		this.generation += 1;
+		this.resolveOutputWaiter(false);
+		if (this.recovering) return;
 		const gen = this.generation;
 		if (this.jobActive) {
 			this.pendingDecode = true;
@@ -785,7 +985,7 @@ export class FrameDecoder {
 	}
 
 	private maybeLookahead(anchorFrame: number) {
-		if (this.disposed || this.jobActive || !this.track || !this.index) return;
+		if (this.disposed || this.jobActive || this.recovering || !this.track || !this.index) return;
 		const gopId = this.index.frameToGop[anchorFrame];
 		if (gopId < 0) return;
 
@@ -863,6 +1063,7 @@ export class FrameDecoder {
 
 		this.activeJobGen = gen;
 		this.jobActive = true;
+		this.jobFeeding = true;
 		this.jobFrame = frame;
 		this.jobStartGop = startGopId;
 		this.jobGop = targetGopId;
@@ -909,7 +1110,33 @@ export class FrameDecoder {
 				this.streamRandomAccessGop = consecutiveForward ? -1 : startGopId;
 			}
 
-			const biasBackward = this.direction < 0;
+			// During multi-GOP drags where consecutive pointer ticks skip entire GOPs,
+			// decode just the keyframe first instead of chasing interior frames the pointer
+			// has already passed, then refine to the exact frame once the pointer slows/pauses.
+			const gopLen = gop.end - gop.start;
+			const keyframeOnly =
+				fast &&
+				!isLookahead &&
+				!canContinue &&
+				!isLeading &&
+				gop.keyFrame >= 0 &&
+				gopLen >= 30 &&
+				targetSample - startGop.start > Math.max(12, index.maxReorder + 4) &&
+				this.velocity >= gopLen;
+			if (keyframeOnly) {
+				this.jobFrame = gop.keyFrame;
+				this.jobTargetSample = startGop.start;
+				this.jobStopSample = Math.min(gop.end - 1, startGop.start + index.maxReorder + 1);
+				clearTimeout(this.refineTimer);
+				const exactFrame = frame;
+				this.refineTimer = setTimeout(() => {
+					if (!this.disposed && this.target === exactFrame && !this.ring.has(exactFrame)) {
+						this.velocity = 1;
+						this.scheduleDecode(exactFrame, false);
+					}
+				}, REFINE_DELAY_MS);
+			}
+
 			// Pre-buffer the GOP's byte span in a single async read so the sample loop runs
 			// synchronously without yielding a microtask on every frame.
 			const firstSample = track.samples[Math.min(startSample, gop.end - 1)];
@@ -919,7 +1146,7 @@ export class FrameDecoder {
 				firstSample.offset + firstSample.size,
 				lastSample.offset + lastSample.size
 			);
-			const buffered = await this.reader.ensureRange(minOff, maxEnd, biasBackward);
+			const buffered = await this.reader.ensureRange(minOff, maxEnd);
 			if (!buffered || this.disposed || this.generation !== gen || decoder.state !== 'configured') {
 				return;
 			}
@@ -951,13 +1178,13 @@ export class FrameDecoder {
 
 				let data = this.reader.peek(sample.offset, sample.size);
 				if (!data) {
-					data = await this.reader.slice(sample.offset, sample.size, false);
+					data = await this.reader.slice(sample.offset, sample.size);
 					if (!data || this.disposed || this.generation !== gen || decoder.state !== 'configured') {
 						break;
 					}
 				}
 
-				const currentTarget = isLookahead ? frame : (this.target ?? frame);
+				const currentTarget = this.jobIsLookahead ? this.jobFrame : (this.target ?? this.jobFrame);
 				const isTargetSample = sample.frame === currentTarget;
 				const beforeContiguousWindow =
 					!this.jobFast && sample.frame >= 0 && sample.frame < currentTarget - this.capacity;
@@ -993,125 +1220,149 @@ export class FrameDecoder {
 				i += 1;
 				this.streamNextSample = i;
 			}
+			this.jobFeeding = false;
 
-			// If we finished feeding up to stopSample and still haven't seen the target frame
-			// (e.g. near the end of a GOP with B-frame reordering), feed trailing samples or
-			// next GOP keyframe / flush so the decoder emits it immediately.
-			if (
+			// Wait for the already-fed target frame to emerge from the async hardware decoder
+			// before feeding any trailing samples: `decodeQueueSize === 0` fires when input is
+			// accepted, often several ms before `output(VideoFrame)` arrives on JS. Re-check
+			// `this.jobFrame` in case a coalesced request retargeted the job during settling.
+			let fedNextGopKey = false;
+			while (
 				!this.disposed &&
 				this.generation === gen &&
 				decoder.state === 'configured' &&
 				!this.jobEmittedTarget
 			) {
-				const wanted = isLookahead ? frame : this.target;
-				if (wanted !== null && !this.ring.has(wanted)) {
-					const drained = await waitForIdle(decoder);
-					if (!drained && this.generation === gen) {
-						this.handleDecoderError();
-						return;
-					}
+				const wanted = this.jobFrame;
+				if (wanted < 0 || this.ring.has(wanted)) {
+					if (this.jobFrame !== wanted) continue;
+					break;
 				}
-				if (
+				const drained = await waitForIdle(decoder);
+				if (!drained && this.generation === gen) {
+					this.handleDecoderError();
+					return;
+				}
+				if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+				if (this.jobFrame !== wanted) continue;
+				if (!this.ring.has(wanted) && this.inDecoder.has(wanted)) {
+					await this.waitForOutput(wanted);
+				}
+				if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+				if (this.jobFrame !== wanted) continue;
+				if (this.ring.has(wanted)) break;
+
+				// Only if `wanted` is still buffered inside a deep hardware reorder DPB after
+				// output settled, trickle trailing samples 1 at a time instead of dumping the GOP.
+				while (
+					i < gop.end &&
 					!this.disposed &&
 					this.generation === gen &&
 					decoder.state === 'configured' &&
-					wanted !== null &&
+					this.jobFrame === wanted &&
 					!this.ring.has(wanted)
 				) {
-					while (
-						i < gop.end &&
-						!this.disposed &&
-						this.generation === gen &&
-						decoder.state === 'configured' &&
-						!this.ring.has(wanted)
-					) {
-						if (decoder.decodeQueueSize > this.queueLimit) {
-							const drained = await waitForQueue(decoder, this.queueLimit);
-							if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
-							if (!drained) {
-								this.handleDecoderError();
-								return;
-							}
+					if (decoder.decodeQueueSize > this.queueLimit) {
+						const qDrained = await waitForQueue(decoder, this.queueLimit);
+						if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+						if (!qDrained) {
+							this.handleDecoderError();
+							return;
 						}
-						const sample = track.samples[i];
-						if (sample.size <= 0 || this.isSkippedLeadingSample(i, sample)) {
-							i += 1;
-							this.streamNextSample = i;
-							continue;
-						}
-						const data =
-							this.reader.peek(sample.offset, sample.size) ??
-							(await this.reader.slice(sample.offset, sample.size, false));
-						if (!data || this.disposed || this.generation !== gen || decoder.state !== 'configured')
-							break;
-						if (sample.frame >= 0) this.inDecoder.add(sample.frame);
-						decoder.decode(
-							new EncodedVideoChunk({
-								type: sample.key ? 'key' : 'delta',
-								timestamp: this.chunkTimestamp(sample, i),
-								data
-							})
-						);
+						if (this.jobFrame !== wanted) break;
+					}
+					const sample = track.samples[i];
+					if (sample.size <= 0 || this.isSkippedLeadingSample(i, sample)) {
 						i += 1;
 						this.streamNextSample = i;
+						continue;
 					}
+					const data =
+						this.reader.peek(sample.offset, sample.size) ??
+						(await this.reader.slice(sample.offset, sample.size));
+					if (!data || this.disposed || this.generation !== gen || decoder.state !== 'configured')
+						break;
+					if (sample.frame >= 0) this.inDecoder.add(sample.frame);
+					decoder.decode(
+						new EncodedVideoChunk({
+							type: sample.key ? 'key' : 'delta',
+							timestamp: this.chunkTimestamp(sample, i),
+							data
+						})
+					);
+					i += 1;
+					this.streamNextSample = i;
+					const trickleIdle = await waitForIdle(decoder);
+					if (!trickleIdle && this.generation === gen) {
+						this.handleDecoderError();
+						return;
+					}
+					if (
+						!this.disposed &&
+						this.generation === gen &&
+						decoder.state === 'configured' &&
+						this.jobFrame === wanted &&
+						!this.ring.has(wanted)
+					) {
+						await this.waitForOutput(wanted);
+					}
+				}
+				if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+				if (this.jobFrame !== wanted) continue;
+				if (this.ring.has(wanted)) break;
 
+				if (!fedNextGopKey && targetGopId + 1 < index.gops.length) {
+					fedNextGopKey = true;
+					const nextGop = index.gops[targetGopId + 1];
+					const keySample = track.samples[nextGop.start];
+					const keyData =
+						keySample.size > 0
+							? (this.reader.peek(keySample.offset, keySample.size) ??
+								(await this.reader.slice(keySample.offset, keySample.size)))
+							: null;
 					if (
+						keyData &&
 						!this.disposed &&
 						this.generation === gen &&
-						decoder.state === 'configured' &&
-						!this.ring.has(wanted)
+						decoder.state === 'configured'
 					) {
-						await waitForIdle(decoder);
-					}
-					if (
-						!this.disposed &&
-						this.generation === gen &&
-						decoder.state === 'configured' &&
-						!this.ring.has(wanted)
-					) {
-						if (targetGopId + 1 < index.gops.length) {
-							const nextGop = index.gops[targetGopId + 1];
-							const keySample = track.samples[nextGop.start];
-							const keyData =
-								keySample.size > 0
-									? (this.reader.peek(keySample.offset, keySample.size) ??
-										(await this.reader.slice(keySample.offset, keySample.size, false)))
-									: null;
-							if (
-								keyData &&
-								!this.disposed &&
-								this.generation === gen &&
-								decoder.state === 'configured'
-							) {
-								if (keySample.frame >= 0) this.inDecoder.add(keySample.frame);
-								decoder.decode(
-									new EncodedVideoChunk({
-										type: 'key',
-										timestamp: this.chunkTimestamp(keySample, nextGop.start),
-										data: keyData
-									})
-								);
-								this.streamGop = nextGop.id;
-								this.streamNextSample = nextGop.start + 1;
-								this.streamRandomAccessGop = -1;
-								await waitForIdle(decoder);
-							}
+						if (keySample.frame >= 0) this.inDecoder.add(keySample.frame);
+						decoder.decode(
+							new EncodedVideoChunk({
+								type: 'key',
+								timestamp: this.chunkTimestamp(keySample, nextGop.start),
+								data: keyData
+							})
+						);
+						this.streamGop = nextGop.id;
+						this.streamNextSample = nextGop.start + 1;
+						this.streamRandomAccessGop = -1;
+						const nextIdle = await waitForIdle(decoder);
+						if (!nextIdle && this.generation === gen) {
+							this.handleDecoderError();
+							return;
 						}
 						if (
 							!this.disposed &&
 							this.generation === gen &&
 							decoder.state === 'configured' &&
+							this.jobFrame === wanted &&
 							!this.ring.has(wanted)
 						) {
-							this.streamGop = -1;
-							this.streamNextSample = -1;
-							this.streamRandomAccessGop = -1;
-							this.inDecoder.clear();
-							await decoder.flush();
+							await this.waitForOutput(wanted);
 						}
 					}
 				}
+				if (this.disposed || this.generation !== gen || decoder.state !== 'configured') break;
+				if (this.jobFrame !== wanted) continue;
+				if (!this.ring.has(wanted)) {
+					this.streamGop = -1;
+					this.streamNextSample = -1;
+					this.streamRandomAccessGop = -1;
+					this.inDecoder.clear();
+					await decoder.flush();
+				}
+				if (this.jobFrame === wanted) break;
 			}
 		} catch {
 			if (!this.disposed && this.generation === gen) {
@@ -1122,8 +1373,9 @@ export class FrameDecoder {
 			// by error recovery must not clobber the replacement job's state).
 			if (this.activeJobGen === gen) {
 				this.jobActive = false;
+				this.jobFeeding = false;
 				this.activeJobGen = -1;
-				if (!this.disposed) {
+				if (!this.disposed && !this.recovering) {
 					if (this.pendingDecode) {
 						this.pendingDecode = false;
 						if (this.target !== null && !this.ring.has(this.target)) {
@@ -1134,7 +1386,7 @@ export class FrameDecoder {
 						} else if (this.target !== null && this.ring.has(this.target)) {
 							this.maybeLookahead(this.target);
 						}
-					} else if (!isLookahead && this.target !== null && this.ring.has(this.target)) {
+					} else if (!this.jobIsLookahead && this.target !== null && this.ring.has(this.target)) {
 						this.maybeLookahead(this.target);
 					}
 				}
@@ -1145,6 +1397,7 @@ export class FrameDecoder {
 	/** Stops any pending draw once the native `<video>` has landed on the target frame. */
 	cancel() {
 		clearTimeout(this.refineTimer);
+		this.resolveOutputWaiter(false);
 		this.target = null;
 		this.pendingDecode = false;
 		if (this.jobActive) {
