@@ -181,31 +181,28 @@ private struct MarkStill: View {
 	@State private var image: CGImage?
 
 	var body: some View {
+		let frame = mark.map { workspace.timing.frame(ofMarkTime: $0.time) }
+		let displayImage = frame.flatMap { workspace.cachedStill(forFrame: $0) } ?? image
 		Rectangle().fill(Color.primary.opacity(0.06))
 			.overlay {
-				if let image {
-					Image(decorative: image, scale: 1).resizable().scaledToFit()
+				if let displayImage {
+					Image(decorative: displayImage, scale: 1).resizable().scaledToFit()
 				} else {
 					Image(systemName: "film").foregroundStyle(.secondary)
 				}
 			}
 			.clipShape(RoundedRectangle(cornerRadius: 10))
-			.task(id: mark) {
+			.task(id: frame) {
 				image = nil
-				guard let mark else { return }
-				// Skip jumps swept over in a drag. Use a separate reader and the same frame
-				// midpoint and edit gap as playback, without seeking the live player.
+				guard let frame else { return }
+				if let cached = workspace.cachedStill(forFrame: frame) {
+					image = cached
+					return
+				}
+				// Skip jumps swept over in a drag before decoding uncached stills.
 				do {
 					try await Task.sleep(for: .milliseconds(120))
-					let timing = workspace.timing
-					let frame = timing.frame(ofMarkTime: mark.time)
-					let time = timing.seekTime(ofFrame: frame, duration: workspace.info.duration) + timing.editGap
-					let generator = AVAssetImageGenerator(asset: AVURLAsset(url: workspace.info.url))
-					generator.appliesPreferredTrackTransform = true
-					generator.maximumSize = CGSize(width: 520, height: 260)
-					generator.requestedTimeToleranceBefore = .zero
-					generator.requestedTimeToleranceAfter = .zero
-					let still = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600_000)).image
+					let still = await workspace.loadStill(forFrame: frame)
 					try Task.checkCancellation()
 					image = still
 				} catch {

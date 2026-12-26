@@ -218,28 +218,61 @@ extension VideoTiming {
 		return result
 	}
 
-	/// Media ticks of the frames that play, in presentation order (matching `presentedFrames`).
-	public static func presentedFrameTicks(_ tables: SampleTables) -> [Double] {
-		let composition = compositionTimes(tables).sorted()
-		if tables.elst.isEmpty { return composition }
-		var ticks: [Double] = []
-		for edit in tables.elst {
-			let seconds = edit.segmentDuration / tables.movieTimescale
-			if edit.mediaTime >= 0 && edit.mediaRate != 0 {
-				let end = edit.segmentDuration > 0 ? edit.mediaTime + seconds * tables.timescale : .infinity
-				for tick in composition where tick >= edit.mediaTime && tick < end {
-					ticks.append(tick)
-				}
+	/// Sorts `values` ascending in place in O(n) for already-sorted or bounded B-frame
+	/// reordered timestamps, falling back to Swift's sort otherwise.
+	private static func sortTicks(_ values: inout [Double]) {
+		guard values.count > 1 else { return }
+		var inOrder = true
+		for i in 1..<values.count where values[i] < values[i - 1] {
+			inOrder = false
+			break
+		}
+		if inOrder { return }
+		let maxWindow = 32
+		for i in 1..<values.count {
+			let v = values[i]
+			var j = i - 1
+			if values[j] <= v { continue }
+			let floor = max(0, i - maxWindow)
+			while j >= floor && values[j] > v {
+				values[j + 1] = values[j]
+				j -= 1
+			}
+			values[j + 1] = v
+			if j >= 0 && values[j] > v {
+				values.sort()
+				return
 			}
 		}
-		return ticks
 	}
 
-	/// The frames that play, in order, with the gap a partial-frame edit removes.
-	public static func presentedFrames(_ tables: SampleTables) -> (times: [Double], editGap: Double) {
-		let composition = compositionTimes(tables).sorted()
-		if tables.elst.isEmpty { return (composition.map { $0 / tables.timescale }, 0) }
+	private static func lowerBound(_ sorted: [Double], _ value: Double) -> Int {
+		var low = 0
+		var high = sorted.count
+		while low < high {
+			let mid = (low + high) / 2
+			if sorted[mid] < value { low = mid + 1 } else { high = mid }
+		}
+		return low
+	}
+
+	/// The frames that play, in order, returning both seconds and media ticks in one pass.
+	public static func presentedFramesAndTicks(
+		_ tables: SampleTables,
+		precomputedCts: [Double]? = nil
+	) -> (times: [Double], ticks: [Double], editGap: Double) {
+		var composition = precomputedCts ?? compositionTimes(tables)
+		sortTicks(&composition)
+		if tables.elst.isEmpty {
+			var times: [Double] = []
+			times.reserveCapacity(composition.count)
+			for tick in composition { times.append(tick / tables.timescale) }
+			return (times, composition, 0)
+		}
 		var times: [Double] = []
+		var ticks: [Double] = []
+		times.reserveCapacity(composition.count)
+		ticks.reserveCapacity(composition.count)
 		var editStart = 0.0
 		var leadingEmpty: Double?
 		for edit in tables.elst {
@@ -247,8 +280,13 @@ extension VideoTiming {
 			if edit.mediaTime >= 0 && edit.mediaRate != 0 {
 				if leadingEmpty == nil { leadingEmpty = editStart }
 				let end = edit.segmentDuration > 0 ? edit.mediaTime + seconds * tables.timescale : .infinity
-				for ticks in composition where ticks >= edit.mediaTime && ticks < end {
-					times.append(editStart + (ticks - edit.mediaTime) / tables.timescale)
+				var i = lowerBound(composition, edit.mediaTime)
+				while i < composition.count {
+					let tick = composition[i]
+					if tick >= end { break }
+					times.append(editStart + (tick - edit.mediaTime) / tables.timescale)
+					ticks.append(tick)
+					i += 1
 				}
 			}
 			editStart += seconds
@@ -256,7 +294,21 @@ extension VideoTiming {
 		// An edit that starts partway through a frame hides that frame, and ffmpeg moves the
 		// next one back to the start of the edit rather than leave a gap.
 		let gap = !times.isEmpty && leadingEmpty != nil ? times[0] - leadingEmpty! : 0
-		return (gap > 0 ? times.map { $0 - gap } : times, max(0, gap))
+		if gap > 0 {
+			for i in 0..<times.count { times[i] -= gap }
+		}
+		return (times, ticks, max(0, gap))
+	}
+
+	/// Media ticks of the frames that play, in presentation order (matching `presentedFrames`).
+	public static func presentedFrameTicks(_ tables: SampleTables) -> [Double] {
+		presentedFramesAndTicks(tables).ticks
+	}
+
+	/// The frames that play, in order, with the gap a partial-frame edit removes.
+	public static func presentedFrames(_ tables: SampleTables) -> (times: [Double], editGap: Double) {
+		let r = presentedFramesAndTicks(tables)
+		return (r.times, r.editGap)
 	}
 
 	public static func snap(_ fps: Double, tolerance: Double = 0.015) -> Double {
@@ -265,20 +317,74 @@ extension VideoTiming {
 		return (fps * 100).rounded() / 100
 	}
 
+	/// Exact median of positive frame deltas in O(n) for typical low-cardinality MP4/MOV tick tables.
+	private static func medianPositiveDelta(_ frameTimes: [Double]) -> Double? {
+		var freq: [Double: Int] = [:]
+		var count = 0
+		var overflow = false
+		for i in 1..<frameTimes.count {
+			let delta = frameTimes[i] - frameTimes[i - 1]
+			guard delta > 0 else { continue }
+			count += 1
+			if !overflow {
+				if let prev = freq[delta] {
+					freq[delta] = prev + 1
+				} else if freq.count < 1024 {
+					freq[delta] = 1
+				} else {
+					overflow = true
+				}
+			}
+		}
+		guard count > 0 else { return nil }
+		let mid = count / 2
+		if !overflow {
+			let entries = freq.sorted { $0.key < $1.key }
+			var seen = 0
+			var prevDelta = 0.0
+			for (delta, c) in entries {
+				let nextSeen = seen + c
+				if count % 2 == 0 {
+					if seen < mid && nextSeen >= mid { prevDelta = delta }
+					if nextSeen > mid {
+						return seen == mid ? (prevDelta + delta) / 2 : delta
+					}
+				} else if nextSeen > mid {
+					return delta
+				}
+				seen = nextSeen
+			}
+		}
+		var positive: [Double] = []
+		positive.reserveCapacity(count)
+		for i in 1..<frameTimes.count {
+			let delta = frameTimes[i] - frameTimes[i - 1]
+			if delta > 0 { positive.append(delta) }
+		}
+		positive.sort()
+		return count % 2 == 0 ? (positive[mid - 1] + positive[mid]) / 2 : positive[mid]
+	}
+
 	/// Fits one frame rate to frame timestamps and checks whether it describes them.
 	public static func analyze(_ frameTimes: [Double], timescale: Double) -> FrameTimingAnalysis? {
 		guard frameTimes.count >= 2 else { return nil }
-		let deltas = (1..<frameTimes.count).map { frameTimes[$0] - frameTimes[$0 - 1] }
-		let positive = deltas.filter { $0 > 0 }.sorted()
-		guard !positive.isEmpty else { return nil }
-		let mid = positive.count / 2
-		let typical = positive.count % 2 == 0 ? (positive[mid - 1] + positive[mid]) / 2 : positive[mid]
-		guard typical > 0 else { return nil }
-		let regular = deltas.filter { abs($0 - typical) <= 0.5 * typical }
-		let duration = regular.reduce(0, +) / Double(regular.count)
+		guard let typical = medianPositiveDelta(frameTimes), typical > 0 else { return nil }
+		let halfTypical = 0.5 * typical
+		var regularSum = 0.0
+		var regularCount = 0
+		for i in 1..<frameTimes.count {
+			let delta = frameTimes[i] - frameTimes[i - 1]
+			if abs(delta - typical) <= halfTypical {
+				regularSum += delta
+				regularCount += 1
+			}
+		}
+		guard regularCount > 0 else { return nil }
+		let duration = regularSum / Double(regularCount)
 		var frames = 0.0
 		var span = 0.0
-		for delta in deltas {
+		for i in 1..<frameTimes.count {
+			let delta = frameTimes[i] - frameTimes[i - 1]
 			let spanned = (delta / duration).rounded()
 			if spanned < 1 || spanned > maxFramesPerGap { continue }
 			frames += spanned
@@ -289,10 +395,16 @@ extension VideoTiming {
 		let fps = snap(measured)
 		let frameDuration = 1 / fps
 		let allowed = max(1 / timescale, 0.25 * frameDuration) + 1e-9
-		let uneven = deltas.contains { abs($0 - frameDuration) > allowed }
+		var uneven = false
 		let start = frameTimes[0]
 		var drift = 0.0
-		for (k, time) in frameTimes.enumerated() { drift = max(drift, abs((time - start) * fps - Double(k))) }
+		for k in 0..<frameTimes.count {
+			if k > 0 && !uneven {
+				let delta = frameTimes[k] - frameTimes[k - 1]
+				if abs(delta - frameDuration) > allowed { uneven = true }
+			}
+			drift = max(drift, abs((frameTimes[k] - start) * fps - Double(k)))
+		}
 		return FrameTimingAnalysis(fps: fps, measuredFps: measured, variableFrameRate: uneven || drift > 0.5, maxDriftFrames: drift)
 	}
 

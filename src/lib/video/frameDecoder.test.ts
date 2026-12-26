@@ -100,7 +100,7 @@ describe('ByteWindow race safety', () => {
 		const blob = new Blob([data]);
 		const win = new ByteWindow(blob, 8);
 
-		const pending = win.ensureRange(16, 24, false);
+		const pending = win.ensureRange(16, 24);
 		// Clear while the async slice read is still in flight.
 		win.clear();
 		const committed = await pending;
@@ -108,8 +108,53 @@ describe('ByteWindow race safety', () => {
 		// Window must NOT claim to contain bytes 0..8 from the discarded read at offset 16.
 		expect(win.peek(0, 4)).toBeNull();
 		// A fresh read at offset 0 returns the real bytes 0..4.
-		const fresh = await win.slice(0, 4, false);
+		const fresh = await win.slice(0, 4);
 		expect(Array.from(fresh ?? [])).toEqual([0, 1, 2, 3]);
+	});
+
+	test('caches multiple non-contiguous chunks in LRU order and handles cross-chunk slices', async () => {
+		const data = new Uint8Array(64);
+		for (let i = 0; i < data.length; i += 1) data[i] = i;
+		let sliceCalls = 0;
+		const blob = {
+			size: data.length,
+			slice(start = 0, end = data.length) {
+				sliceCalls += 1;
+				return new Blob([data.subarray(start, end)]);
+			}
+		} as unknown as Blob;
+		const win = new ByteWindow(blob, 8, 4);
+
+		// Alternate between chunks 0 and 4: without multi-chunk LRU this would re-read every time.
+		for (let round = 0; round < 5; round += 1) {
+			const a = await win.slice(0, 4);
+			const b = await win.slice(32, 4);
+			expect(Array.from(a ?? [])).toEqual([0, 1, 2, 3]);
+			expect(Array.from(b ?? [])).toEqual([32, 33, 34, 35]);
+		}
+		expect(sliceCalls).toBe(2);
+
+		// Sample straddling chunk 0 (0..8) and chunk 1 (8..16).
+		const straddle = await win.slice(6, 4);
+		expect(Array.from(straddle ?? [])).toEqual([6, 7, 8, 9]);
+	});
+
+	test('caps prefetch to cache budget, bounds chunk backing buffers, and reads oversized samples', async () => {
+		const data = new Uint8Array(64);
+		for (let i = 0; i < data.length; i += 1) data[i] = i;
+		const blob = new Blob([data]);
+		const win = new ByteWindow(blob, 8, 2);
+
+		await win.ensureRange(0, 64);
+		const first = win.peek(0, 4);
+		expect(Array.from(first ?? [])).toEqual([0, 1, 2, 3]);
+		// Chunk backing buffer must not pin the 64-byte prefetch allocation.
+		expect(first!.buffer.byteLength).toBeLessThanOrEqual(8);
+		expect(win.peek(16, 4)).toBeNull();
+
+		// 10-byte sample at offset 7 spans 3 chunks (> 2 cache slots): still readable directly.
+		const oversized = await win.slice(7, 10);
+		expect(Array.from(oversized ?? [])).toEqual([7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 	});
 });
 
@@ -172,9 +217,11 @@ describe('ring budget and eviction', () => {
 		);
 	});
 
-	test('evicts farthest frame with slight preference for frames ahead of travel', () => {
+	test('evicts frames behind travel direction before frames ahead of it', () => {
 		expect(pickEvictFrame([5, 10, 15], 10, 1)).toBe(5);
 		expect(pickEvictFrame([5, 10, 15], 10, -1)).toBe(15);
+		// Backward lookahead: stale frame 239 (behind target 219) must evict before ahead frame 192.
+		expect(pickEvictFrame([192, 219, 239], 219, -1)).toBe(239);
 		expect(pickEvictFrame([10], 10, 1)).toBeNull();
 	});
 
@@ -237,11 +284,12 @@ describe('FrameDecoder stepping and lookahead', () => {
 		};
 	}
 
-	function installMockWebCodecs(manualGate = false) {
+	function installMockWebCodecs(manualGate = false, asyncOutputDelayMs = 0) {
 		const stats = {
 			decodeCalls: 0,
 			flushCalls: 0,
 			resetCalls: 0,
+			isConfigSupportedCalls: 0,
 			closedFrames: [] as number[],
 			pendingOutputs: [] as Array<{ timestamp: number; emit: () => void }>
 		};
@@ -264,6 +312,7 @@ describe('FrameDecoder stepping and lookahead', () => {
 			private listeners = new Map<string, Set<() => void>>();
 
 			static async isConfigSupported() {
+				stats.isConfigSupportedCalls += 1;
 				return { supported: true };
 			}
 
@@ -296,9 +345,7 @@ describe('FrameDecoder stepping and lookahead', () => {
 				stats.decodeCalls += 1;
 				this.decodeQueueSize += 1;
 				const ts = chunk.timestamp;
-				const emit = () => {
-					this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
-					this.notifyDequeue();
+				const emitFrame = () => {
 					if (this.state !== 'configured') return;
 					const frame = {
 						timestamp: ts,
@@ -307,6 +354,15 @@ describe('FrameDecoder stepping and lookahead', () => {
 						}
 					} as unknown as VideoFrame;
 					this.output(frame);
+				};
+				const emit = () => {
+					this.decodeQueueSize = Math.max(0, this.decodeQueueSize - 1);
+					this.notifyDequeue();
+					if (asyncOutputDelayMs > 0) {
+						setTimeout(emitFrame, asyncOutputDelayMs);
+					} else {
+						emitFrame();
+					}
 				};
 				if (manualGate) {
 					stats.pendingOutputs.push({ timestamp: ts, emit });
@@ -465,6 +521,212 @@ describe('FrameDecoder stepping and lookahead', () => {
 		expect(stats.closedFrames).toEqual([2, 3]);
 		expect(drawn).toEqual([0, 1]);
 
+		decoder.dispose();
+	});
+
+	test('waits for async hardware output after dequeue instead of dumping trailing GOP frames', async () => {
+		const { blob, track } = makeSyntheticGop(120);
+		mockedTrack = track;
+		// Simulate real hardware decoders where dequeue fires before output arrives 5 ms later.
+		const stats = installMockWebCodecs(false, 5);
+
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+		// Lazy config probing stops on the first supported config instead of probing all 4.
+		expect(stats.isConfigSupportedCalls).toBe(1);
+
+		for (let f = 0; f <= 20; f += 1) {
+			decoder.request(f);
+			const deadline = Date.now() + 500;
+			while (drawn[drawn.length - 1] !== f && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 4));
+			}
+			expect(drawn[drawn.length - 1]).toBe(f);
+		}
+		expect(stats.resetCalls).toBe(0);
+		expect(stats.flushCalls).toBe(0);
+		// Should decode sequentially (~22 frames) rather than dumping the 120-frame GOP.
+		expect(stats.decodeCalls).toBeLessThanOrEqual(25);
+
+		decoder.dispose();
+	});
+
+	test('retargets output wait when a coalesced request arrives during settling', async () => {
+		const { blob, track } = makeSyntheticGop(30);
+		mockedTrack = track;
+		const stats = installMockWebCodecs(true);
+
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		// Feed frames 0..6 (stopSample = 5 + 0 + 1 = 6); job pauses waiting for frame 5.
+		decoder.request(5);
+		await settle(4);
+		expect(stats.pendingOutputs.map((o) => o.timestamp)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+
+		// Drain 0..4 while 5 and 6 remain in-decoder; then request 6 while settling on 5.
+		for (let i = 0; i < 5; i += 1) stats.pendingOutputs.shift()!.emit();
+		decoder.request(6);
+		// Emit 5 first; the job must retarget to 6 and still emit/draw 6 (even if it trickles 7).
+		stats.pendingOutputs.shift()!.emit();
+		await settle(2);
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+
+		expect(drawn[drawn.length - 1]).toBe(6);
+		decoder.dispose();
+	});
+
+	test('queues requests while fallback config probe is pending instead of reopening failed config', async () => {
+		const { blob, track } = makeSyntheticGop(30);
+		mockedTrack = track;
+		const configuredHw: Array<string | undefined> = [];
+		let resolveFallback!: (v: { supported: boolean }) => void;
+		let probeCount = 0;
+		let errorCb: ((err: unknown) => void) | null = null;
+		const drawn: number[] = [];
+
+		class MockChunk {
+			type: 'key' | 'delta';
+			timestamp: number;
+			constructor(init: { type: 'key' | 'delta'; timestamp: number }) {
+				this.type = init.type;
+				this.timestamp = init.timestamp;
+			}
+		}
+		class MockDecoder {
+			state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
+			decodeQueueSize = 0;
+			private output: (frame: VideoFrame) => void;
+			static isConfigSupported() {
+				probeCount += 1;
+				if (probeCount === 1) return Promise.resolve({ supported: true });
+				return new Promise<{ supported: boolean }>((r) => (resolveFallback = r));
+			}
+			constructor(init: { output: (frame: VideoFrame) => void; error: (err: unknown) => void }) {
+				this.output = init.output;
+				errorCb = init.error;
+			}
+			addEventListener() {}
+			removeEventListener() {}
+			configure(cfg: VideoDecoderConfig) {
+				this.state = 'configured';
+				configuredHw.push(cfg.hardwareAcceleration);
+			}
+			decode(chunk: MockChunk) {
+				const ts = chunk.timestamp;
+				queueMicrotask(() => {
+					if (this.state !== 'configured') return;
+					this.output({ timestamp: ts, close: () => {} } as unknown as VideoFrame);
+				});
+			}
+			async flush() {}
+			reset() {
+				this.state = 'unconfigured';
+			}
+			close() {
+				this.state = 'closed';
+			}
+		}
+		globalThis.EncodedVideoChunk = MockChunk as unknown as typeof EncodedVideoChunk;
+		globalThis.VideoDecoder = MockDecoder as unknown as typeof VideoDecoder;
+
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		decoder.request(0);
+		await settle(2);
+		expect(configuredHw).toEqual(['prefer-hardware']);
+
+		// Trigger decode error while a job is active and another request preempts it;
+		// neither the request nor the preempted job's finally may reopen prefer-hardware.
+		decoder.request(10);
+		errorCb!(new Error('hw failure'));
+		decoder.request(5);
+		await settle(2);
+		expect(configuredHw).toEqual(['prefer-hardware']);
+
+		resolveFallback({ supported: true });
+		await settle(6);
+		expect(configuredHw).toEqual(['prefer-hardware', undefined]);
+		expect(drawn[drawn.length - 1]).toBe(5);
+		decoder.dispose();
+	});
+
+	test('treats a shared null trackPromise as unsupported without re-reading the file', async () => {
+		const { blob, track } = makeSyntheticGop(10);
+		mockedTrack = track;
+		installMockWebCodecs(false);
+		let unsupported = false;
+		const decoder = new FrameDecoder(
+			blob,
+			() => {},
+			() => {
+				unsupported = true;
+			},
+			() => {},
+			Promise.resolve(null)
+		);
+		await settle(4);
+		expect(unsupported).toBe(true);
+		decoder.dispose();
+	});
+
+	test('does not coalesce onto a canceled lookahead job', async () => {
+		const { blob, track } = makeSyntheticGop(30);
+		mockedTrack = track;
+		const stats = installMockWebCodecs(true);
+		const drawn: number[] = [];
+		let readyResolve!: () => void;
+		const ready = new Promise<void>((r) => (readyResolve = r));
+		const decoder = new FrameDecoder(
+			blob,
+			(frame) => drawn.push(frame),
+			() => {},
+			readyResolve
+		);
+		await ready;
+
+		decoder.request(0);
+		await settle(4);
+		stats.pendingOutputs.shift()!.emit();
+		stats.pendingOutputs.shift()!.emit();
+		await settle(4);
+
+		// Ring hit on frame 1 starts lookahead for frame 2; cancel before requesting frame 4.
+		decoder.request(1);
+		await settle(4);
+		decoder.cancel();
+		decoder.request(4);
+		while (stats.pendingOutputs.length > 0) {
+			stats.pendingOutputs.shift()!.emit();
+			await settle(2);
+		}
+		await settle(4);
+		expect(drawn[drawn.length - 1]).toBe(4);
 		decoder.dispose();
 	});
 });

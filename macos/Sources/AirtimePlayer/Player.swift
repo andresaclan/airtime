@@ -112,6 +112,12 @@ public final class VideoPlayer {
 		close()
 		generation += 1
 		let generation = self.generation
+		// Parse `moov` off MainActor in one pass (timing + track sample index) in parallel
+		// with AVURLAsset metadata loading.
+		let parsedTask = Task.detached { () -> (timing: VideoTiming, index: VideoTrackIndex?)? in
+			guard let moov = VideoTiming.readMoov(url) else { return nil }
+			return VideoTrackIndex.parseTimingAndTrack(moov: moov)
+		}
 		let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
 		let name = url.lastPathComponent
 		guard try await asset.load(.isPlayable) else { throw OpenError.unplayable(name) }
@@ -128,9 +134,10 @@ public final class VideoPlayer {
 		// The file's own sample tables, or no marking: Airtime won't guess frame times. That
 		// includes fragmented MP4s, where AVFoundation's seeks themselves were seen to show
 		// the wrong picture (frame-check --as on remuxed fixtures).
-		guard let moov = VideoTiming.readMoov(url), let parsed = VideoTiming.parse(moov: moov) else {
+		guard let parsedResult = await parsedTask.value else {
 			throw OpenError.noFrameTimes(name)
 		}
+		let parsed = parsedResult.timing
 		let timing = parsed.timing
 		let source = FrameRateSource.container
 		guard generation == self.generation else { throw CancellationError() }
@@ -151,7 +158,8 @@ public final class VideoPlayer {
 			creationDate: creationDate, mimeType: mimeType(url), hasAudio: hasAudio)
 		observe()
 		let displaySize = CGSize(width: abs(rect.width), height: abs(rect.height))
-		if let decoder = await FrameDecoder.open(url: url, track: track, moov: moov, transform: transform, displaySize: displaySize),
+		if let trackIndex = parsedResult.index,
+			let decoder = await FrameDecoder.open(url: url, track: track, index: trackIndex, transform: transform, displaySize: displaySize),
 			generation == self.generation
 		{
 			decoder.setHandlers(
@@ -350,6 +358,12 @@ public final class VideoPlayer {
 			if let timing { frame = timing.frame(at: canonical(player.currentTime().seconds)) }
 		}
 		frame = max(0, min(lastFrame, frame + count))
+		if abs(count) > maxStep || seekInFlight {
+			requestPreview(frame)
+		} else if stops.isEmpty, let hit = frameDecoder?.cachedFrame(frame) {
+			previewClear?.cancel()
+			previewFrame = hit
+		}
 		requestSeek(frame)
 	}
 
@@ -539,10 +553,8 @@ public final class VideoPlayer {
 				previewClear?.cancel()
 				if let exact = frameDecoder?.cachedFrame(target) {
 					previewFrame = exact
-				} else if target != frame || !stops.isEmpty {
-					// Never cover a stop or intermediate seek with another frame's preview;
-					// when settling on the final target, keep the current cover through the
-					// 34 ms handover below so AVPlayerLayer doesn't flash the pre-drag frame.
+				} else if previewFrame?.frame != target {
+					// Never cover a presented frame with a different frame's preview.
 					previewFrame = nil
 				}
 			}
@@ -556,7 +568,9 @@ public final class VideoPlayer {
 					try? await Task.sleep(for: .milliseconds(34))
 					if !Task.isCancelled, self.presentedFrame == self.frame, self.deferredScrubFrame == nil {
 						self.previewFrame = nil
-						self.frameDecoder?.cancelPending()
+						if self.frameDecoder?.cachedFrame(self.frame) == nil {
+							self.frameDecoder?.cancelPending()
+						}
 					}
 				}
 			}

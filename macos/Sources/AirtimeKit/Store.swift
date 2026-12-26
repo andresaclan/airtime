@@ -55,15 +55,33 @@ public final class Store: @unchecked Sendable {
 		public var unreadable: [URL]
 	}
 
+	private let decoder = JSONDecoder()
+
+	private struct SchemaHeader: Decodable {
+		var schemaVersion: Int?
+	}
+
 	public func readSessions() -> ReadResult {
 		var sessions: [Session] = []
 		var unreadable: [URL] = []
 		let files = (try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil)) ?? []
 		for file in files where file.pathExtension == "json" {
-			guard let data = try? Data(contentsOf: file),
-				let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			guard let data = try? Data(contentsOf: file) else {
+				unreadable.append(file)
+				continue
+			}
+			// Fast path for current-schema files: decode directly without a JSONSerialization
+			// parse + re-encode round trip. Older or newer schemas fall through to `migrateSession`.
+			if let header = try? decoder.decode(SchemaHeader.self, from: data),
+				header.schemaVersion == AirtimeKit.schemaVersion,
+				let session = try? decoder.decode(Session.self, from: data)
+			{
+				sessions.append(session)
+				continue
+			}
+			guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
 				let migrated = try? migrateSession(object),
-				let session = try? JSONDecoder().decode(Session.self, from: JSONSerialization.data(withJSONObject: migrated))
+				let session = try? decoder.decode(Session.self, from: JSONSerialization.data(withJSONObject: migrated))
 			else {
 				unreadable.append(file)
 				continue
@@ -77,8 +95,15 @@ public final class Store: @unchecked Sendable {
 		try write(session, to: sessionsDir.appendingPathComponent(fileName(session.id)))
 	}
 
-	public func delete(sessionId: String) {
-		try? fm.removeItem(at: sessionsDir.appendingPathComponent(fileName(sessionId)))
+	public func delete(sessionId: String) throws {
+		do {
+			try fm.removeItem(at: sessionsDir.appendingPathComponent(fileName(sessionId)))
+		} catch let error as NSError
+			where (error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError)
+				|| (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
+		{
+			return
+		}
 	}
 
 	public func session(fingerprint: String) -> Session? {
@@ -101,12 +126,12 @@ public final class Store: @unchecked Sendable {
 
 	public func draft(fingerprint: String) -> Draft? {
 		guard let data = try? Data(contentsOf: draftsDir.appendingPathComponent(fileName(fingerprint))) else { return nil }
-		return try? JSONDecoder().decode(Draft.self, from: data)
+		return try? decoder.decode(Draft.self, from: data)
 	}
 
 	public func drafts() -> [Draft] {
 		let files = (try? fm.contentsOfDirectory(at: draftsDir, includingPropertiesForKeys: nil)) ?? []
-		return files.compactMap { try? JSONDecoder().decode(Draft.self, from: Data(contentsOf: $0)) }
+		return files.compactMap { try? decoder.decode(Draft.self, from: Data(contentsOf: $0)) }
 			.sorted { $0.updatedAt > $1.updatedAt }
 	}
 
@@ -123,7 +148,7 @@ public final class Store: @unchecked Sendable {
 	// MARK: Library
 
 	public func library() -> LibraryFile {
-		guard let data = try? Data(contentsOf: libraryURL), let file = try? JSONDecoder().decode(LibraryFile.self, from: data) else { return LibraryFile() }
+		guard let data = try? Data(contentsOf: libraryURL), let file = try? decoder.decode(LibraryFile.self, from: data) else { return LibraryFile() }
 		return file
 	}
 

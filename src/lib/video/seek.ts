@@ -228,7 +228,7 @@ export function seek(
 	video: HTMLVideoElement,
 	time: number,
 	timing: FrameTiming,
-	options?: { scrubbing?: boolean }
+	options?: { scrubbing?: boolean; deferMs?: number }
 ) {
 	// Seeking while the frame rate is measured (just after a video opens) ends the
 	// probe's playback, and the probe then leaves the playhead where the seek put it.
@@ -237,7 +237,7 @@ export function seek(
 	preview?.show(frameAt(time, timing));
 	if (options?.scrubbing && preview?.active?.()) {
 		clearDeferred(video);
-		const timer = setTimeout(() => commitScrub(video), SCRUB_DEFER_MS);
+		const timer = setTimeout(() => commitScrub(video), options.deferMs ?? SCRUB_DEFER_MS);
 		deferred.set(video, { time, timing, timer });
 	} else {
 		clearDeferred(video);

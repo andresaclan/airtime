@@ -79,10 +79,30 @@
 	let trackRef: HTMLDivElement | null = $state(null);
 	let containerRef: HTMLDivElement | null = $state(null);
 	let isDragging = $state(false);
+	/** Cached track rect refreshed on pointerdown and resize so pointermove causes zero forced layouts. */
+	let trackRect: { left: number; width: number; bottom: number } | null = null;
 	/** Last frame sought during a mouse drag, to skip redundant seeks within one frame. */
 	let lastDragFrame: number | null = null;
 	/** Where a press that landed on a mark started; null once it moves off into a drag. */
 	let markPressX: number | null = null;
+
+	function refreshTrackRect(): { left: number; width: number; bottom: number } | null {
+		if (!trackRef) return null;
+		const r = trackRef.getBoundingClientRect();
+		trackRect = { left: r.left, width: r.width, bottom: r.bottom };
+		return trackRect;
+	}
+
+	$effect(() => {
+		const el = trackRef;
+		if (!el) return;
+		refreshTrackRect();
+		const observer = new ResizeObserver(() => {
+			trackRect = null;
+		});
+		observer.observe(el);
+		return () => observer.disconnect();
+	});
 
 	// A press this close to a mark (horizontally) goes to the mark's exact frame. Wider
 	// for a fingertip, which also covers the mark next to it, so the nearer one wins.
@@ -199,7 +219,8 @@
 
 	function moveTouch(event: PointerEvent) {
 		if (!touch || !videoElement || !trackRef) return;
-		const rect = trackRef.getBoundingClientRect();
+		const rect = trackRect ?? refreshTrackRect();
+		if (!rect || rect.width <= 0) return;
 		const wasPrecise = precise;
 		if (!precise) {
 			touch.anchorY = Math.max(touch.anchorY, event.clientY);
@@ -312,7 +333,8 @@
 		return Number.isFinite(last) ? formatFrameClock(frameLabel(last, timing) + 1, timing) : '';
 	});
 
-	let progressPercent = $derived(duration > 0 ? (currentTime / duration) * 100 : 0);
+	let progressRatio = $derived(duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0);
+	let progressPercent = $derived(progressRatio * 100);
 
 	// Faint ticks at a round interval, so the distance between marks can be judged.
 	const TICK_STEPS = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
@@ -341,7 +363,7 @@
 	}
 
 	function getFrameFromPosition(clientX: number): number {
-		const box = trackRef?.getBoundingClientRect();
+		const box = trackRect ?? refreshTrackRect();
 		if (!box || box.width <= 0 || duration <= 0) return 0;
 		const percent = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
 		return clampFrame(frameAt(percent * duration, timing), duration, timing);
@@ -350,8 +372,8 @@
 	/** The mark nearest the pointer, if the press is on the track or the flags above it. */
 	function markNear(clientX: number, clientY: number, pointerType: string): Mark | null {
 		if (!trackRef || duration <= 0) return null;
-		const rect = trackRef.getBoundingClientRect();
-		if (clientY > rect.bottom + 4) return null;
+		const rect = trackRect ?? refreshTrackRect();
+		if (!rect || clientY > rect.bottom + 4) return null;
 		const reach = pointerType === 'mouse' ? MARK_REACH_PX.fine : MARK_REACH_PX.coarse;
 		let nearest: Mark | null = null;
 		let nearestDistance = reach;
@@ -374,6 +396,7 @@
 		// One finger scrubs; a second one is ignored.
 		if (isDragging) return;
 		event.preventDefault();
+		refreshTrackRect();
 		containerRef.setPointerCapture(event.pointerId);
 		activePointer = event.pointerId;
 
@@ -528,7 +551,7 @@
 		{/each}
 
 		<!-- Progress fill -->
-		<div class="timeline-progress" style="width: {progressPercent}%;"></div>
+		<div class="timeline-progress" style="transform: scaleX({progressRatio});"></div>
 
 		<!-- Playhead thumb -->
 		<div class="timeline-thumb" style="left: {progressPercent}%;"></div>
@@ -615,9 +638,11 @@
 		position: absolute;
 		left: 0;
 		top: 0;
+		width: 100%;
 		height: 100%;
 		background: hsl(var(--at-fg) / 0.45);
 		border-radius: 3px;
+		transform-origin: left center;
 		pointer-events: none;
 	}
 

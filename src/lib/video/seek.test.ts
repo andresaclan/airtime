@@ -313,6 +313,15 @@ describe('deferred native seeks during active scrub', () => {
 		vi.advanceTimersByTime(80);
 		expect(fake.assigned).toEqual([0.35, 0.45]);
 		fake.land();
+		// Custom deferMs keeps native seeks deferred across 80 ms hold repeats until release.
+		for (let i = 1; i <= 5; i += 1) {
+			seek(element, i * 0.1 + 0.05, timing, { scrubbing: true, deferMs: 160 });
+			vi.advanceTimersByTime(80);
+		}
+		expect(fake.assigned).toEqual([0.35, 0.45]);
+		commitScrub(element);
+		expect(fake.assigned).toEqual([0.35, 0.45, 0.55]);
+		fake.land();
 		expect(seekPending(element)).toBe(false);
 		unregister();
 	});

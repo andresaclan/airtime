@@ -159,6 +159,18 @@ func timing(named name: String) -> Timing {
 		let sessions = store.readSessions().sessions
 		#expect(sessions.count == first.imported)
 
+		// Newer schema files must remain unreadable (not decoded by the v5 fast path) and untouched.
+		let futureURL = dir.appendingPathComponent("sessions/future.json")
+		let validData = try JSONEncoder().encode(sessions[0])
+		var futureObj = try #require(try JSONSerialization.jsonObject(with: validData) as? [String: Any])
+		futureObj["schemaVersion"] = 999
+		futureObj["id"] = "future"
+		try JSONSerialization.data(withJSONObject: futureObj).write(to: futureURL)
+		let afterFuture = store.readSessions()
+		#expect(afterFuture.sessions.count == first.imported)
+		#expect(afterFuture.unreadable.count == 1)
+		try? FileManager.default.removeItem(at: futureURL)
+
 		// The same video saved under another id (as the other app would) doesn't come in.
 		var other = sessions[0]
 		other.id = "another-id"

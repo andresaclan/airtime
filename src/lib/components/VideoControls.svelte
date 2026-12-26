@@ -8,7 +8,7 @@
 	} from '$lib/video/frames';
 	import { displayedFrame } from '$lib/video/presentedFrame';
 	import { keyboardKey } from '$lib/keybinds';
-	import { seek, targetTime } from '$lib/video/seek';
+	import { commitScrub, seek, targetTime } from '$lib/video/seek';
 
 	interface Props {
 		isPlaying: boolean;
@@ -44,6 +44,9 @@
 		if (isPlaying) {
 			videoElement.pause();
 		} else {
+			stopHold();
+			keyScrubbing = false;
+			commitScrub(videoElement);
 			void videoElement.play().catch(() => {});
 		}
 	}
@@ -69,19 +72,24 @@
 		return direction > 0 ? frame < lastFrameIndex(knownDuration(), timing) : frame > 0;
 	}
 
-	function step(direction: 1 | -1) {
-		if (direction > 0) stepFrameForward();
-		else stepFrameBack();
+	function step(direction: 1 | -1, scrubbing = false) {
+		if (direction > 0) stepFrameForward(scrubbing);
+		else stepFrameBack(scrubbing);
 	}
 
 	// Holding a step button repeats it, so walking through a jump on a touchscreen
 	// doesn't take a tap per frame. A short press steps once, on click.
 	const HOLD_DELAY_MS = 350;
 	const HOLD_REPEAT_MS = 80;
+	// Longer than HOLD_REPEAT_MS (and typical OS key-repeat intervals) so native `<video>`
+	// stays deferred through the hold and commits once on release via `commitScrub`.
+	const HOLD_DEFER_MS = HOLD_REPEAT_MS * 2;
 	let holdTimer: ReturnType<typeof setTimeout> | undefined;
 	let holdRepeat: ReturnType<typeof setInterval> | undefined;
 	// Set once a press has turned into a hold, so the click on release doesn't step again.
 	let heldDirection: 1 | -1 | null = null;
+	// True only while held keyboard stepping owns a deferred scrub seek.
+	let keyScrubbing = false;
 
 	function startHold(event: PointerEvent, direction: 1 | -1) {
 		if (event.button !== 0) return;
@@ -97,7 +105,7 @@
 	// Reads the element's target: the prop only catches up on the next timeupdate.
 	function repeatStep(direction: 1 | -1) {
 		if (videoElement && canStep(direction, targetTime(videoElement))) {
-			step(direction);
+			step(direction, true);
 		} else {
 			// The button is about to disable, so no click will follow to clear the hold.
 			stopHold();
@@ -108,6 +116,7 @@
 	function stopHold() {
 		clearTimeout(holdTimer);
 		clearInterval(holdRepeat);
+		if (heldDirection !== null && videoElement) commitScrub(videoElement);
 	}
 
 	// Clicks without a hold (a tap, the keyboard, assistive tech) step once. Keyboard
@@ -123,25 +132,39 @@
 	$effect(() => stopHold);
 
 	// Repeated steps don't wait for seeks to land: seek() keeps one in flight and shows
-	// cached frames meanwhile, so the picture keeps moving on long-GOP clips.
+	// cached frames meanwhile, so the picture keeps moving on long-GOP clips. Held repeats
+	// defer native `<video>` seeks so hardware decoding doesn't contend with FrameDecoder.
 	function repeatKeyStep(event: KeyboardEvent, direction: 1 | -1) {
 		event.preventDefault();
-		if (canStep(direction, videoElement ? targetTime(videoElement) : undefined)) step(direction);
+		if (canStep(direction, videoElement ? targetTime(videoElement) : undefined)) {
+			if (event.repeat) keyScrubbing = true;
+			step(direction, event.repeat);
+		}
 	}
 
 	// Stepping while playing would be overtaken by playback, so a step always pauses first.
-	function stepFrameForward() {
+	function stepFrameForward(scrubbing = false) {
 		if (!videoElement) return;
 		videoElement.pause();
 		const newTime = getSteppedTime(1);
-		seek(videoElement, newTime, timing);
+		seek(
+			videoElement,
+			newTime,
+			timing,
+			scrubbing ? { scrubbing: true, deferMs: HOLD_DEFER_MS } : undefined
+		);
 	}
 
-	function stepFrameBack() {
+	function stepFrameBack(scrubbing = false) {
 		if (!videoElement) return;
 		videoElement.pause();
 		const newTime = getSteppedTime(-1);
-		seek(videoElement, newTime, timing);
+		seek(
+			videoElement,
+			newTime,
+			timing,
+			scrubbing ? { scrubbing: true, deferMs: HOLD_DEFER_MS } : undefined
+		);
 	}
 
 	function toggleMute() {
@@ -222,9 +245,17 @@
 			}
 		}
 	}
+	function handleKeyUp(event: KeyboardEvent) {
+		if (!videoElement || !keyScrubbing) return;
+		const pressed = keyboardKey(event.key);
+		if (pressed === ',' || pressed === '.' || pressed === 'ArrowLeft' || pressed === 'ArrowRight') {
+			keyScrubbing = false;
+			commitScrub(videoElement);
+		}
+	}
 </script>
 
-<svelte:window onkeydown={handleKeyDown} />
+<svelte:window onkeydown={handleKeyDown} onkeyup={handleKeyUp} />
 
 <div class="playback-section">
 	<!-- Center: frame stepping and play -->

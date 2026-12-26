@@ -75,6 +75,7 @@ private final class DecodeQueueState: @unchecked Sendable {
 	var streamGop = -1
 	var streamNextSample = -1
 	var streamRandomAccessGop = -1
+	var needsDecoderReset = false
 	var windowStart: UInt64 = 0
 	var windowBytes = Data()
 	var failures = 0
@@ -93,6 +94,7 @@ private final class DecodeQueueState: @unchecked Sendable {
 		streamGop = -1
 		streamNextSample = -1
 		streamRandomAccessGop = -1
+		needsDecoderReset = false
 	}
 
 	func clearWindow() {
@@ -150,6 +152,7 @@ public final class FrameDecoder: @unchecked Sendable {
 	private var closed = false
 	private var pendingJob: (frame: Int, fast: Bool, isLookahead: Bool, gen: UInt64)?
 	private var workerRunning = false
+	private var explicitDecodeDepth = 0
 	private var onFrame: (@Sendable (PreviewFrame) -> Void)?
 	private var onUnsupported: (@Sendable () -> Void)?
 	private var refineWork: DispatchWorkItem?
@@ -184,9 +187,19 @@ public final class FrameDecoder: @unchecked Sendable {
 		transform: CGAffineTransform,
 		displaySize: CGSize
 	) async -> FrameDecoder? {
-		guard let index = VideoTrackIndex.parse(moov: moov), index.frameCount > 0, !index.samples.isEmpty else {
-			return nil
-		}
+		guard let index = VideoTrackIndex.parse(moov: moov) else { return nil }
+		return await open(url: url, track: track, index: index, transform: transform, displaySize: displaySize)
+	}
+
+	/// Creates an on-demand decoder from an already-parsed `VideoTrackIndex` and video track.
+	public static func open(
+		url: URL,
+		track: AVAssetTrack,
+		index: VideoTrackIndex,
+		transform: CGAffineTransform,
+		displaySize: CGSize
+	) async -> FrameDecoder? {
+		guard index.frameCount > 0, !index.samples.isEmpty else { return nil }
 		guard let descriptions = try? await track.load(.formatDescriptions),
 			let first = descriptions.first
 		else { return nil }
@@ -197,6 +210,7 @@ public final class FrameDecoder: @unchecked Sendable {
 			Darwin.close(fd)
 			return nil
 		}
+		let fileSize = UInt64(st.st_size)
 		let coded = CMVideoFormatDescriptionGetDimensions(first)
 		let pixels = Int(coded.width) * Int(coded.height)
 		// 24 frames up to 1080p (~74 MB NV12), 16 frames at 4K (~199 MB NV12); freed immediately on play/close.
@@ -207,7 +221,7 @@ public final class FrameDecoder: @unchecked Sendable {
 			transform: transform,
 			displaySize: displaySize,
 			fileDescriptor: fd,
-			fileSize: UInt64(st.st_size),
+			fileSize: fileSize,
 			capacity: capacity
 		)
 		// Verify VideoToolbox can create a session for this format description up front.
@@ -314,7 +328,8 @@ public final class FrameDecoder: @unchecked Sendable {
 			}
 		}
 
-		// 3. Schedule on-demand decode for `clamped` (cancelling any stale GOP work).
+		// 3. Schedule on-demand decode for `clamped` (preempted in-GOP jobs skip waiting for
+		//    async frames and the next job continues sequentially via `canContinue`).
 		enqueueLocked(frame: clamped, fast: fast, isLookahead: false)
 		lock.unlock()
 		return immediate
@@ -323,7 +338,7 @@ public final class FrameDecoder: @unchecked Sendable {
 	/// Decodes `frame` on demand and awaits its exact `PreviewFrame` (used by `frame-check` and benchmarks).
 	public func decode(_ frame: Int) async -> PreviewFrame? {
 		let clamped = max(0, min(frameCount - 1, frame))
-		if let hit = cachedFrame(clamped) { return hit }
+		if let hit = prepareExplicitDecodeLookup(clamped) { return hit }
 		return await withCheckedContinuation { continuation in
 			decodeQueue.async { [weak self] in
 				guard let self else {
@@ -339,21 +354,37 @@ public final class FrameDecoder: @unchecked Sendable {
 				self.generation &+= 1
 				let gen = self.generation
 				self.currentTarget = clamped
+				self.explicitDecodeDepth += 1
 				self.lock.unlock()
 				self.runJobOnQueue(frame: clamped, fast: false, isLookahead: false, gen: gen, emit: false)
+				self.lock.lock()
+				self.explicitDecodeDepth -= 1
+				self.lock.unlock()
 				continuation.resume(returning: self.cachedFrame(clamped))
 			}
 		}
 	}
 
-	/// Cancels pending decode work once AVPlayer has landed on the target frame.
+	private func prepareExplicitDecodeLookup(_ clamped: Int) -> PreviewFrame? {
+		lock.lock()
+		defer { lock.unlock() }
+		if lastRequested >= 0 && clamped != lastRequested {
+			direction = clamped > lastRequested ? 1 : -1
+		}
+		lastRequested = clamped
+		return ring[clamped]
+	}
+
+	/// Cancels pending preview decode work once AVPlayer has landed on the target frame.
 	public func cancelPending() {
 		lock.lock()
 		refineWork?.cancel()
 		refineWork = nil
-		currentTarget = nil
 		pendingJob = nil
-		generation &+= 1
+		if explicitDecodeDepth == 0 {
+			currentTarget = nil
+			generation &+= 1
+		}
 		lock.unlock()
 	}
 
@@ -567,9 +598,10 @@ public final class FrameDecoder: @unchecked Sendable {
 
 	private func runJobOnQueue(frame: Int, fast: Bool, isLookahead: Bool, gen: UInt64, emit: Bool) {
 		guard !queueState.tornDown, frame >= 0, frame < index.frameCount else { return }
-		let targetSample = index.frameToSample[frame]
+		guard isCurrentGeneration(gen) else { return }
+		let initialTargetSample = index.frameToSample[frame]
 		let targetGopId = index.frameToGop[frame]
-		guard targetSample >= 0, targetGopId >= 0 else { return }
+		guard initialTargetSample >= 0, targetGopId >= 0 else { return }
 
 		let gop = index.gops[targetGopId]
 		// Open-GOP leading pictures (HEVC RASL after a CRA keyframe) depend on the preceding GOP.
@@ -581,7 +613,7 @@ public final class FrameDecoder: @unchecked Sendable {
 			!(isLeading && queueState.streamRandomAccessGop == targetGopId) &&
 			(queueState.streamGop == targetGopId || queueState.streamGop == startGopId) &&
 			queueState.streamNextSample >= startGop.start &&
-			queueState.streamNextSample <= targetSample
+			queueState.streamNextSample <= initialTargetSample
 
 		let startSample: Int
 		if canContinue {
@@ -592,7 +624,9 @@ public final class FrameDecoder: @unchecked Sendable {
 				queueState.streamGop == targetGopId - 1 &&
 				queueState.streamNextSample == gop.start
 			if !consecutiveForward && queueState.streamGop != -1 {
-				guard createSessionOnQueue() != nil else { return }
+				// Reuse the hardware VTDecompressionSession across GOP jumps instead of tearing
+				// down and recreating it over XPC (~16-21 ms saved per non-sequential jump).
+				queueState.needsDecoderReset = true
 			}
 			startSample = startGop.start
 			queueState.streamGop = startGopId
@@ -603,13 +637,47 @@ public final class FrameDecoder: @unchecked Sendable {
 		guard let vtSession = ensureSessionOnQueue() else { return }
 
 		lock.lock()
+		if closed || generation != gen {
+			lock.unlock()
+			return
+		}
 		let dir = direction
+		let vel = velocity
+		let gopLen = gop.end - gop.start
+		// During multi-GOP drags where consecutive pointer ticks skip entire GOPs, decode
+		// just the keyframe first (~4 ms vs ~83-109 ms) and let the 35 ms refine timer chase
+		// into the GOP once the pointer slows or stops.
+		let keyframeOnly =
+			fast && !isLookahead && !canContinue && !isLeading &&
+			gop.keyFrame >= 0 &&
+			gopLen >= 30 &&
+			initialTargetSample - startGop.start > 12 &&
+			vel >= gopLen
+		let jobFrame = keyframeOnly ? gop.keyFrame : frame
+		let jobTargetSample = keyframeOnly ? startGop.start : initialTargetSample
+		let jobFast = fast
+		if keyframeOnly, currentTarget == frame {
+			let exactFrame = frame
+			let work = DispatchWorkItem { [weak self] in
+				guard let self else { return }
+				self.lock.lock()
+				guard !self.closed, self.currentTarget == exactFrame, self.ring[exactFrame] == nil else {
+					self.lock.unlock()
+					return
+				}
+				self.velocity = 1
+				self.enqueueLocked(frame: exactFrame, fast: false, isLookahead: false)
+				self.lock.unlock()
+			}
+			refineWork?.cancel()
+			refineWork = work
+			DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(35), execute: work)
+		}
 		lock.unlock()
 
-		// Pre-buffer the entire job's byte range once (biasing backward only on this single read
-		// when scrubbing backward, so the previous GOP is also pulled into the 4 MB window).
+		// Pre-buffer the job's byte range once via `pread` (safe against in-place file truncation).
 		let firstSample = index.samples[startSample]
-		let lastSample = index.samples[targetSample]
+		let lastSample = index.samples[jobTargetSample]
 		let minOff = min(firstSample.offset, lastSample.offset)
 		let maxEnd = max(
 			firstSample.offset &+ UInt64(max(0, firstSample.size)),
@@ -621,8 +689,13 @@ public final class FrameDecoder: @unchecked Sendable {
 
 		let decodeFailed = LockedFlag()
 		var i = startSample
-		while i <= targetSample {
-			guard isCurrentGeneration(gen) else { break }
+		var preempted = false
+		while i <= jobTargetSample {
+			guard isCurrentGeneration(gen) else {
+				preempted = true
+				break
+			}
+
 			let sample = index.samples[i]
 
 			if sample.size <= 0 {
@@ -645,9 +718,9 @@ public final class FrameDecoder: @unchecked Sendable {
 				break
 			}
 
-			let isTargetSample = sample.frame == frame
-			let beforeContiguous = !fast && sample.frame >= 0 && sample.frame < frame - capacity
-			let skipCandidate = !sample.key && !isTargetSample && i < targetSample && (fast || beforeContiguous)
+			let isTargetSample = sample.frame == jobFrame
+			let beforeContiguous = !jobFast && sample.frame >= 0 && sample.frame < jobFrame - capacity
+			let skipCandidate = !sample.key && !isTargetSample && i < jobTargetSample && (jobFast || beforeContiguous)
 			if skipCandidate {
 				let isNonRef = queueState.windowBytes.withUnsafeBytes { raw -> Bool in
 					let base = raw.bindMemory(to: UInt8.self).baseAddress!
@@ -666,7 +739,12 @@ public final class FrameDecoder: @unchecked Sendable {
 				}
 			}
 
-			guard let sampleBuffer = makeSampleBuffer(windowBytes: queueState.windowBytes, range: byteRange, sample: sample) else {
+			guard let sampleBuffer = makeSampleBuffer(
+				windowBytes: queueState.windowBytes,
+				range: byteRange,
+				sample: sample,
+				resetDecoder: queueState.needsDecoderReset
+			) else {
 				i += 1
 				queueState.streamNextSample = i
 				continue
@@ -674,13 +752,13 @@ public final class FrameDecoder: @unchecked Sendable {
 
 			let sampleFrame = sample.frame
 			let sampleGop = sampleFrame >= 0 ? index.frameToGop[sampleFrame] : targetGopId
-			let anchor = (isLookahead && fast) ? (dir < 0 ? gop.maxFrame : gop.minFrame) : frame
+			let anchor = (isLookahead && jobFast) ? (dir < 0 ? gop.maxFrame : gop.minFrame) : jobFrame
 			let keep = sampleFrame >= 0 && VideoTrackIndex.shouldKeepDecoded(
 				frame: sampleFrame,
 				target: anchor,
 				gopMin: index.gops[sampleGop].minFrame,
 				gopMax: index.gops[sampleGop].maxFrame,
-				fast: fast,
+				fast: jobFast,
 				capacity: capacity,
 				direction: dir
 			)
@@ -690,6 +768,8 @@ public final class FrameDecoder: @unchecked Sendable {
 				flags.insert(._DoNotOutputFrame)
 			}
 
+			let expectedFrame = jobFrame
+			let isFastJob = jobFast
 			let status = VTDecompressionSessionDecodeFrame(
 				vtSession,
 				sampleBuffer: sampleBuffer,
@@ -718,7 +798,7 @@ public final class FrameDecoder: @unchecked Sendable {
 					self.lock.unlock()
 					return
 				}
-				if keep || sampleFrame == frame {
+				if keep || sampleFrame == expectedFrame || sampleFrame == self.currentTarget {
 					self.storeFrameLocked(sampleFrame, preview)
 				}
 				let handler = self.onFrame
@@ -727,7 +807,7 @@ public final class FrameDecoder: @unchecked Sendable {
 				if emit, activeTarget != nil, self.generation == gen {
 					if sampleFrame == activeTarget {
 						shouldDeliver = true
-					} else if fast, self.ring[activeTarget!] == nil {
+					} else if isFastJob, self.ring[activeTarget!] == nil {
 						shouldDeliver = true
 					} else {
 						shouldDeliver = false
@@ -744,6 +824,7 @@ public final class FrameDecoder: @unchecked Sendable {
 				decodeFailed.set()
 				break
 			}
+			queueState.needsDecoderReset = false
 			if i == gop.start {
 				queueState.streamGop = targetGopId
 				if queueState.streamRandomAccessGop != targetGopId {
@@ -754,8 +835,11 @@ public final class FrameDecoder: @unchecked Sendable {
 			queueState.streamNextSample = i
 		}
 
-		// Wait for queued frames to finish decoding without flushing/destroying the DPB.
-		VTDecompressionSessionWaitForAsynchronousFrames(vtSession)
+		// Wait for queued frames when the job ran to completion; if preempted for a jump
+		// to another GOP, let the next job's ResetDecoderBeforeDecoding flush asynchronously.
+		if !preempted {
+			VTDecompressionSessionWaitForAsynchronousFrames(vtSession)
+		}
 
 		if decodeFailed.isSet {
 			queueState.failures += 1
@@ -764,7 +848,7 @@ public final class FrameDecoder: @unchecked Sendable {
 			} else {
 				_ = createSessionOnQueue()
 			}
-		} else {
+		} else if !preempted {
 			queueState.failures = 0
 		}
 	}
@@ -782,7 +866,18 @@ public final class FrameDecoder: @unchecked Sendable {
 		ring[frame] = preview
 	}
 
-	private func makeSampleBuffer(windowBytes: Data, range: Range<Int>, sample: VideoSample) -> CMSampleBuffer? {
+	private func attachResetIfNeeded(_ sampleBuffer: CMSampleBuffer, resetDecoder: Bool) {
+		guard resetDecoder else { return }
+		// Buffer-level CMAttachment per Apple QA1957 (not the per-sample attachments array).
+		CMSetAttachment(
+			sampleBuffer,
+			key: kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding,
+			value: kCFBooleanTrue,
+			attachmentMode: kCMAttachmentMode_ShouldPropagate
+		)
+	}
+
+	private func makeSampleBuffer(windowBytes: Data, range: Range<Int>, sample: VideoSample, resetDecoder: Bool) -> CMSampleBuffer? {
 		let count = range.count
 		guard count > 0 else { return nil }
 		var blockBuffer: CMBlockBuffer?
@@ -827,7 +922,8 @@ public final class FrameDecoder: @unchecked Sendable {
 			sampleSizeEntryCount: 1,
 			sampleSizeArray: &sampleSize,
 			sampleBufferOut: &sampleBuffer
-		) == noErr else { return nil }
+		) == noErr, let sampleBuffer else { return nil }
+		attachResetIfNeeded(sampleBuffer, resetDecoder: resetDecoder)
 		return sampleBuffer
 	}
 }

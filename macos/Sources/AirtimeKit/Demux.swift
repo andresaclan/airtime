@@ -104,9 +104,26 @@ public struct VideoTrackIndex: Sendable {
 		)
 	}
 
-	/// Parses the first video track's sample table and GOP index from a `moov` box.
-	public static func parse(moov bytes: [UInt8]) -> VideoTrackIndex? {
+	/// Parses both timing and video track index from `moov` in a single pass, computing
+	/// composition times once instead of three times.
+	public static func parseTimingAndTrack(moov bytes: [UInt8]) -> (timing: VideoTiming, index: VideoTrackIndex?)? {
 		guard let tables = VideoTiming.sampleTables(bytes) else { return nil }
+		let cts = VideoTiming.compositionTimes(tables)
+		let (times, ticks, gap) = VideoTiming.presentedFramesAndTicks(tables, precomputedCts: cts)
+		guard let analysis = VideoTiming.analyze(times, timescale: tables.timescale) else { return nil }
+		let timing = VideoTiming(analysis: analysis, editGap: gap, frameTimes: times, timescale: tables.timescale)
+		let index = parse(moov: bytes, tables: tables, precomputedCts: cts, presentedTicks: ticks)
+		return (timing, index)
+	}
+
+	/// Parses the first video track's sample table and GOP index from a `moov` box.
+	public static func parse(
+		moov bytes: [UInt8],
+		tables preTables: SampleTables? = nil,
+		precomputedCts: [Double]? = nil,
+		presentedTicks preTicks: [Double]? = nil
+	) -> VideoTrackIndex? {
+		guard let tables = preTables ?? VideoTiming.sampleTables(bytes) else { return nil }
 		let r = BoxReader(bytes: bytes)
 		guard let moov = r.boxes(0, bytes.count).first(where: { $0.type == "moov" }) else { return nil }
 		if r.child(moov, "mvex") != nil { return nil }
@@ -139,9 +156,9 @@ public struct VideoTrackIndex: Sendable {
 				r.entries(box, size: { _ in 4 }, read: { o, _ in r.u32(o).map(Int.init) }).map(Set.init)
 			}
 
-			let cts = VideoTiming.compositionTimes(tables)
+			let cts = precomputedCts ?? VideoTiming.compositionTimes(tables)
 			guard cts.count == sizes.count else { return nil }
-			let presentedTicks = VideoTiming.presentedFrameTicks(tables)
+			let presentedTicks = preTicks ?? VideoTiming.presentedFramesAndTicks(tables, precomputedCts: cts).ticks
 			var frameOfTicks: [Double: Int] = [:]
 			frameOfTicks.reserveCapacity(presentedTicks.count)
 			for (idx, tick) in presentedTicks.enumerated() {
@@ -219,15 +236,15 @@ public struct VideoTrackIndex: Sendable {
 		return sawVcl
 	}
 
-	/// Evicts the cached frame farthest from `target`, biasing slightly against frames behind
-	/// the current direction of travel. Never evicts `target`.
+	/// Evicts frames behind the current direction of travel before frames ahead of it,
+	/// so backward lookahead batches don't immediately evict their own newest frames.
 	public static func pickEvictFrame(frames: some Sequence<Int>, target: Int, direction: Int) -> Int? {
 		var worstFrame: Int?
 		var worstScore = -1.0
 		for frame in frames where frame != target {
 			let delta = frame - target
 			let behind = delta * direction < 0
-			let score = Double(abs(delta)) * (behind ? 1.25 : 1.0)
+			let score = behind ? 1e9 + Double(abs(delta)) : Double(abs(delta))
 			if score > worstScore {
 				worstScore = score
 				worstFrame = frame
